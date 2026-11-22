@@ -10,7 +10,7 @@ app:
   align_maven_jdk: true  # javac 是否按 Maven 的 Java 8 对齐
 
 task_architecture:
-  enabled: false              # 新 router/supervisor 启动开关；私图本身不依赖它
+  enabled: true               # 新 router/supervisor 启动开关；私图本身不依赖它
   max_attempts: 3
   concurrency_global: 1
   concurrency_per_workspace: 1

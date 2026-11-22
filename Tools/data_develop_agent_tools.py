@@ -21,6 +21,7 @@ from langchain_core.messages import ToolMessage
 from langchain_core.tools import tool
 from langgraph.types import Command, interrupt
 from langgraph.prebuilt import ToolRuntime
+from Tools.registry import AgentToolRuntime
 from lxml import etree
 
 from SPO.main_agent_state_model import NeedAddInfo
@@ -39,7 +40,7 @@ dda_config = config.get("agent", {}).get(AGENT_NAME, {})
 
 
 async def _register_project_coords(
-        runtime: ToolRuntime, app_type: str, project_date: str, project_name: str) -> None:
+        runtime: AgentToolRuntime, app_type: str, project_date: str, project_name: str) -> None:
     """initialize_project 成功后把真实坐标回填到项目登记表；失败不影响建项目。"""
     project_id = runtime.state.get("project_id")
     admin_id = admin_id_of(getattr(runtime.context, "user_id", None))
@@ -50,7 +51,7 @@ async def _register_project_coords(
         )
 
 
-async def _materialize_after_init(runtime: ToolRuntime) -> str:
+async def _materialize_after_init(runtime: AgentToolRuntime) -> str:
     """项目目录成功建立后立即把 cluster_resources/profile 配置拷进 resources。"""
     project_id = runtime.state.get("project_id")
     admin_id = admin_id_of(getattr(runtime.context, "user_id", None))
@@ -436,7 +437,7 @@ def _remove_dir_error_handler(_, path, exc):
 
 @register_tool(AGENT_NAME)
 @tool
-async def initialize_project(runtime: ToolRuntime, project_name: str | None = None) -> Command | str:
+async def initialize_project(runtime: AgentToolRuntime, project_name: str | None = None) -> Command | str:
     """
     初始化项目
     参数： project_name: 项目名称(可选, 若不填，则系统自动处理)
@@ -525,7 +526,7 @@ async def initialize_project(runtime: ToolRuntime, project_name: str | None = No
 
 @register_tool(AGENT_NAME)
 @tool
-def add_maven_dependence(runtime: ToolRuntime, maven_list: MavenList) -> str:
+def add_maven_dependence(runtime: AgentToolRuntime, maven_list: MavenList) -> str:
     """
     在原有的基础上一次性添加 一种或多种 maven 依赖
     参数：
@@ -634,7 +635,7 @@ def add_maven_dependence(runtime: ToolRuntime, maven_list: MavenList) -> str:
 
 @register_tool(AGENT_NAME)
 @tool
-def change_maven_dependence_version(runtime: ToolRuntime, maven_list: MavenList) -> str:
+def change_maven_dependence_version(runtime: AgentToolRuntime, maven_list: MavenList) -> str:
     """
     一次性修改 一个或多个 已有的 Maven 依赖的版本号
     参数：
@@ -706,7 +707,7 @@ def change_maven_dependence_version(runtime: ToolRuntime, maven_list: MavenList)
 
 @register_tool(AGENT_NAME)
 @tool
-def remove_maven_dependence(runtime: ToolRuntime, maven_list: MavenList) -> str:
+def remove_maven_dependence(runtime: AgentToolRuntime, maven_list: MavenList) -> str:
     """
     一次性移除 一个或多个 已有的 Maven 依赖
     参数：
@@ -872,7 +873,7 @@ def view_java_class_by_jar(
 @register_tool(AGENT_NAME)
 @register_tool("CVA", priority=1)
 @tool
-def get_jar_by_maven(runtime: ToolRuntime, maven_list: MavenList | None = None) -> str:
+def get_jar_by_maven(runtime: AgentToolRuntime, maven_list: MavenList | None = None) -> str:
     """
     获取 maven项目 中指定或所有依赖 对应的jar包路径
     参数：
@@ -929,7 +930,7 @@ def get_jar_by_maven(runtime: ToolRuntime, maven_list: MavenList | None = None) 
 
 @register_tool(AGENT_NAME)
 @tool
-def write_big_data_app_code(runtime: ToolRuntime, code: str, file_path: str) -> str:
+def write_big_data_app_code(runtime: AgentToolRuntime, code: str, file_path: str) -> str:
     """
     书写大数据应用的代码 到指定文件
     参数:
@@ -1012,7 +1013,7 @@ def _change_interval_content(
 @register_tool(AGENT_NAME)
 @tool
 def change_big_data_app_code(
-        runtime: ToolRuntime, new_code: str,
+        runtime: AgentToolRuntime, new_code: str,
         file_path: str, start_idx: int,
         end_idx: int | None = None
 ) -> str:
@@ -1053,7 +1054,7 @@ def change_big_data_app_code(
 
 @register_tool(AGENT_NAME)
 @tool
-def add_big_data_app_code(runtime: ToolRuntime, new_code: str, file_path: str, auto_wrap: bool = True) -> str:
+def add_big_data_app_code(runtime: AgentToolRuntime, new_code: str, file_path: str, auto_wrap: bool = True) -> str:
     """
     追加 代码 到 指定文件的 末尾
     参数：
@@ -1100,7 +1101,7 @@ def add_big_data_app_code(runtime: ToolRuntime, new_code: str, file_path: str, a
 
 @register_tool(AGENT_NAME)
 @tool
-def view_app_interval_code(runtime: ToolRuntime, file_path: str, start_idx: int, end_idx: int | None = None) -> str:
+def view_app_interval_code(runtime: AgentToolRuntime, file_path: str, start_idx: int, end_idx: int | None = None) -> str:
     """
     查看指定区间的大数据应用代码
     参数:
@@ -1142,7 +1143,7 @@ def view_app_interval_code(runtime: ToolRuntime, file_path: str, start_idx: int,
 @register_tool(AGENT_NAME)
 @tool
 def verify_big_data_app_code(
-        runtime: ToolRuntime, file_path: str,
+        runtime: AgentToolRuntime, file_path: str,
         enable_filter: bool = False, filter_items: list[str] | None = None,
 ) -> str:
     """
@@ -1201,7 +1202,7 @@ def verify_big_data_app_code(
 
 @register_tool(AGENT_NAME)
 @tool
-def mvn_verify_project(runtime: ToolRuntime) -> str:
+def mvn_verify_project(runtime: AgentToolRuntime) -> str:
     """
     整体验证对应的项目（会自动锁定项目目录）
     参数：无
@@ -1229,7 +1230,7 @@ def mvn_verify_project(runtime: ToolRuntime) -> str:
 
 @register_tool(AGENT_NAME)
 @tool
-def write_md_document(runtime: ToolRuntime, md_path: str, content: str) -> str:
+def write_md_document(runtime: AgentToolRuntime, md_path: str, content: str) -> str:
     """
     为这个项目写专门的md文档
     参数:
@@ -1268,7 +1269,7 @@ def write_md_document(runtime: ToolRuntime, md_path: str, content: str) -> str:
 @register_tool(AGENT_NAME)
 @tool
 def change_md_document(
-        runtime: ToolRuntime, md_path: str, new_content: str,
+        runtime: AgentToolRuntime, md_path: str, new_content: str,
         start_idx: int, end_idx: int | None = None
 ) -> str:
     """
@@ -1308,7 +1309,7 @@ def change_md_document(
 
 @register_tool(AGENT_NAME)
 @tool
-def add_md_document(runtime: ToolRuntime, new_content: str, md_path: str, auto_wrap: bool = True) -> str:
+def add_md_document(runtime: AgentToolRuntime, new_content: str, md_path: str, auto_wrap: bool = True) -> str:
     """
     追加 文档内容 到 指定markdown文件的 末尾
     参数：
@@ -1353,7 +1354,7 @@ def add_md_document(runtime: ToolRuntime, new_content: str, md_path: str, auto_w
 
 @register_tool(AGENT_NAME)
 @tool
-def view_md_document(runtime: ToolRuntime, md_path: str, start_idx: int, end_idx: int | None = None) -> str:
+def view_md_document(runtime: AgentToolRuntime, md_path: str, start_idx: int, end_idx: int | None = None) -> str:
     """
         查看指定区间的markdown文档内容
         参数:
@@ -1452,7 +1453,7 @@ def info_inquiry(need_add_info: NeedAddInfo) -> str:
 @register_tool(AGENT_NAME)
 @tool
 def register_submit_command(
-        runtime: ToolRuntime, app_name: str,
+        runtime: AgentToolRuntime, app_name: str,
         main_class: str, parallelism: int = 1,
         yjm: int | None = None, ytm: int | None = None,
         yn: int | None = None, ynm: str | None = None,

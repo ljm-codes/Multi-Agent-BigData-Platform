@@ -12,12 +12,18 @@
 
 二、Agent 工具调用
 """
-from typing import Callable, List, Tuple, Literal
+from typing import Any, Callable, List, Tuple, Literal
 
 from langchain_core.runnables import Runnable
 from langchain_core.tools import BaseTool
+from langgraph.prebuilt import ToolRuntime
 
+from SPO.main_agent_state_model import MainStateContext
 from Tools.share_check_tool import is_flink_app, is_spark_app
+
+# 工具签名里不要用裸 ToolRuntime：其 context 泛型默认 None，Pydantic 序列化
+# 会对每次工具调用报 PydanticSerializationUnexpectedValue。用具体 context 类型。
+AgentToolRuntime = ToolRuntime[MainStateContext, Any]
 
 _TOOL_REGISTRY: dict[str, list[BaseTool | Callable[[Callable | Runnable], BaseTool]]] = {}
 _TOOL_SEQUENCE: dict[str: dict[int, list[str]]] = {}  # Agent_name -> 级别 -> 工具名

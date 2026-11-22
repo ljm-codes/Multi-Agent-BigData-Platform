@@ -419,11 +419,14 @@ async def dispatch_chat(state: DevelopAgentMainState, runtime: Runtime) -> List[
     if work_enabled:
         system_content += (
             "\n\n[新任务通道]\n"
-            "新任务/新建项目用 submit_task；查看任务用 list_tasks/get_task；问结果用 ask_task；"
+            "新任务/新建项目用 submit_task；查看任务用 list_tasks/get_task；"
+            "问当前进度用 get_task_progress；问结果用 ask_task；"
             "不要再填 send_info_list/project_id 走旧的开发派发；"
             "只验证用 submit_task(action='verify', workspace_id=...)，只提交用 action='submit'；"
             "开发+验证用 action='run'。submit_task 返回 ack 后，用 out_to_user 告诉用户 task_id "
             "和 queued/running，不要重复提交同一条消息。"
+            "如果 submit_task 返回 gate_pending，不要新建任务，先让用户处理现有 gate"
+            "（任务板或聊天面板）。"
             "\n[任务 gate 规则]\n"
             "gate 永远不能由你代替用户回答。用户问确认内容时：先 get_task(task_id) 找到 open gate，"
             "把 question、payload 要点、options 转述给用户，前端会显示回答面板；此时不要调 answer_gate。"

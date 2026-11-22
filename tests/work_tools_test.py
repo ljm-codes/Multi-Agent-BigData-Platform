@@ -14,7 +14,9 @@ from SPO.work_model import (
 )
 from Tasks.work_supervisor import WorkSupervisor
 from Tools.db import AsyncSessionLocal, async_engine
-from Tools.work_tools import answer_gate, ask_task, get_task, list_tasks, submit_task
+from Tools.work_tools import (
+    answer_gate, ask_task, get_task, get_task_progress, list_tasks, submit_task,
+)
 
 
 class WorkToolsTest(unittest.IsolatedAsyncioTestCase):
@@ -145,6 +147,12 @@ class WorkToolsTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(detail.get("ok"))
             self.assertEqual(detail["task"]["task_id"], task_id)
             self.assertIsNotNone(detail.get("latest_summary"))
+            progress = json.loads(await get_task_progress.coroutine(
+                self.runtime, task_id=task_id))
+            self.assertTrue(progress.get("ok"))
+            self.assertEqual(progress["task_status"], "completed")
+            self.assertEqual(progress["run"]["status"], "ended")
+            self.assertEqual(progress["run"]["progress"].get("phase"), "finalized")
 
             with patch("agent.work_summary_agent.answer_includes_verification",
                        AsyncMock(return_value=False)):
@@ -183,6 +191,38 @@ class WorkToolsTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(workspace.app_type, "spark")
             self.assertEqual(self.runner_calls[0]["pipeline"],
                              ["analysis", "verify"])
+
+    async def test_submit_blocked_when_workspace_has_open_gate(self):
+        import json
+        with patch("Tools.work_tools.architecture_enabled", return_value=True), \
+                patch("Tools.work_tools.work_supervisor", self.sup):
+            ack = json.loads(await submit_task.coroutine(
+                self.runtime, task_title="gate guard",
+                task_goal="写一个 Flink 作业",
+                workspace_title="gate guard ws"))
+            task_id = ack["task_id"]
+            workspace_id = ack["workspace_id"]
+            gate_id = str(uuid.uuid4())
+            async with AsyncSessionLocal() as session:
+                session.add(WorkGate(
+                    gate_id=gate_id, task_id=task_id, kind="verify_manual",
+                    question="确认继续？", payload={"msg": "shallow"},
+                    options=[], status="open",
+                ))
+                await session.commit()
+            self.runtime.state["messages"] = [
+                HumanMessage(content="再开一个新任务", id="msg-guard-2")]
+            blocked = json.loads(await submit_task.coroutine(
+                self.runtime, task_title="should not create",
+                task_goal="新任务", workspace_id=workspace_id))
+            self.assertFalse(blocked.get("ok"), blocked)
+            self.assertEqual(blocked.get("reason"), "gate_pending")
+            self.assertEqual(blocked.get("gate_id"), gate_id)
+            async with AsyncSessionLocal() as session:
+                count = len((await session.scalars(
+                    select(WorkTask).where(
+                        WorkTask.workspace_id == workspace_id))).all())
+            self.assertEqual(count, 1)
 
     async def test_answer_gate_is_read_only_and_system_event_submit_blocked(self):
         import json

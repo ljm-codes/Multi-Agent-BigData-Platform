@@ -18,6 +18,7 @@ from uuid import uuid4
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import tool
 from langgraph.prebuilt import ToolRuntime
+from Tools.registry import AgentToolRuntime
 from langgraph.types import Command, interrupt
 
 from SPO.main_agent_state_model import NeedAddInfo
@@ -32,7 +33,7 @@ from load_config.config import config, ROOT_BASE_DIR_PATH
 AGENT_NAME = "DAA"
 
 
-async def _register_project_coords(runtime: ToolRuntime, project_date: str, project_name: str) -> None:
+async def _register_project_coords(runtime: AgentToolRuntime, project_date: str, project_name: str) -> None:
     """initialize_project 成功后把真实坐标回填到项目登记表；失败不影响建项目。"""
     project_id = runtime.state.get("project_id")
     admin_id = admin_id_of(getattr(runtime.context, "user_id", None))
@@ -43,7 +44,7 @@ async def _register_project_coords(runtime: ToolRuntime, project_date: str, proj
         )
 
 
-async def _materialize_after_init(runtime: ToolRuntime) -> str:
+async def _materialize_after_init(runtime: AgentToolRuntime) -> str:
     """项目目录建好后立即把 cluster_resources/profile 配置拷进 resources。"""
     project_id = runtime.state.get("project_id")
     admin_id = admin_id_of(getattr(runtime.context, "user_id", None))
@@ -96,7 +97,7 @@ if _PYTHON_LIB_DIR is None:
     logger.warning(f"config.yaml 中 agent.{AGENT_NAME}.python_lib_dir 未配置或不是目录，源码查看工具将不可用")
 
 
-def _project_path(runtime: ToolRuntime) -> Path | None:
+def _project_path(runtime: AgentToolRuntime) -> Path | None:
     """项目根目录；还没初始化（state 里没有 project_name）时返回 None"""
     p_name = runtime.state.get("project_name")
     if not p_name:
@@ -263,7 +264,7 @@ def analysis_business_files(project_path: Path) -> tuple[list[Path], list[Path]]
 
 @register_tool(AGENT_NAME)
 @tool
-async def initialize_project(runtime: ToolRuntime, project_name: str | None = None) -> Command | str:
+async def initialize_project(runtime: AgentToolRuntime, project_name: str | None = None) -> Command | str:
     """
     初始化数据分析项目（只需调用一次，之后的写代码/改代码都靠它写回的项目名来定位）
     参数：
@@ -311,7 +312,7 @@ async def initialize_project(runtime: ToolRuntime, project_name: str | None = No
 
 @register_tool(AGENT_NAME)
 @tool
-def write_analysis_app_code(runtime: ToolRuntime, code: str, file_path: str) -> str:
+def write_analysis_app_code(runtime: AgentToolRuntime, code: str, file_path: str) -> str:
     """
     把分析代码写入指定文件（文件与所在目录不存在时会自动创建）
     参数：
@@ -344,7 +345,7 @@ def write_analysis_app_code(runtime: ToolRuntime, code: str, file_path: str) -> 
 @register_tool(AGENT_NAME)
 @tool
 def change_analysis_app_code(
-        runtime: ToolRuntime, new_code: str,
+        runtime: AgentToolRuntime, new_code: str,
         file_path: str, start_idx: int,
         end_idx: int | None = None
 ) -> str:
@@ -404,7 +405,7 @@ def change_analysis_app_code(
 
 @register_tool(AGENT_NAME)
 @tool
-def add_analysis_app_code(runtime: ToolRuntime, new_code: str, file_path: str, auto_wrap: bool = True) -> str:
+def add_analysis_app_code(runtime: AgentToolRuntime, new_code: str, file_path: str, auto_wrap: bool = True) -> str:
     """
     把代码追加到文件末尾
     参数：
@@ -445,7 +446,7 @@ def add_analysis_app_code(runtime: ToolRuntime, new_code: str, file_path: str, a
 @register_tool(AGENT_NAME)
 @tool
 def view_analysis_app_code(
-        runtime: ToolRuntime, file_path: str,
+        runtime: AgentToolRuntime, file_path: str,
         start_idx: int | None = None, end_idx: int | None = None
 ) -> str:
     """
@@ -500,7 +501,7 @@ def view_analysis_app_code(
 
 @register_tool(AGENT_NAME)
 @tool
-def verify_analysis_app_code(runtime: ToolRuntime, file_path: str) -> str:
+def verify_analysis_app_code(runtime: AgentToolRuntime, file_path: str) -> str:
     """
     检查分析代码能否通过 python 编译（只做静态检查：不执行代码、不连集群、不产生任何文件）
     参数：
@@ -896,7 +897,7 @@ def info_inquiry(need_add_info: NeedAddInfo) -> str:
 @register_tool(AGENT_NAME)
 @tool
 def register_submit_command(
-        runtime: ToolRuntime,
+        runtime: AgentToolRuntime,
         app_name: str,
         main_file: str,
         num_executors: int | None = None,

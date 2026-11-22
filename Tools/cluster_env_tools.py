@@ -11,6 +11,7 @@ from confluent_kafka.admin import AdminClient, OffsetSpec
 from hdfs import InsecureClient
 from langchain_core.tools import tool
 from langgraph.prebuilt import ToolRuntime
+from Tools.registry import AgentToolRuntime
 from sqlalchemy import select, and_, text
 
 from SPO.cluster_env_model import ProjectResource
@@ -64,7 +65,7 @@ def _json(data) -> str:
 @register_tool("CVA", priority=1)
 @register_tool("MA", priority=1)
 @tool
-def get_project_resources(runtime: ToolRuntime, project_id: str = "") -> str:
+def get_project_resources(runtime: AgentToolRuntime, project_id: str = "") -> str:
     """
     作用：读取项目当前 materialize 后的环境资源（cluster_resources + profile 合并结果），并检查配置漂移。
           生成代码、写测试、验证前应先调用本工具；不要凭记忆猜项目资源。
@@ -182,7 +183,7 @@ def get_project_resources(runtime: ToolRuntime, project_id: str = "") -> str:
 @register_tool("CVA", priority=1)
 @register_tool("MA", priority=1)
 @tool
-def get_cluster_env(runtime: ToolRuntime, project_id: str = "",
+def get_cluster_env(runtime: AgentToolRuntime, project_id: str = "",
                     profile_id: int | None = None) -> str:
     """
     作用：读取当前可用的集群环境配置。

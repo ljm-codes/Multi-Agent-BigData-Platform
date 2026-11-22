@@ -27,6 +27,7 @@ from typing import Any, Optional, Tuple, Literal
 import requests
 from langchain_core.tools import tool
 from langgraph.prebuilt import ToolRuntime
+from Tools.registry import AgentToolRuntime
 from langgraph.types import interrupt
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
@@ -129,7 +130,7 @@ def _get_json(uri: str, *, timeout: int = _HTTP_TIMEOUT,
 
 @register_tool(AGENT_NAME, 1)
 @tool("yarn__get_app")
-def yarn_get_app(runtime: ToolRuntime) -> str:
+def yarn_get_app(runtime: AgentToolRuntime) -> str:
     """
     (工具优先级：1)
     取一个 YARN 应用的状态和终局。
@@ -163,7 +164,7 @@ def yarn_get_app(runtime: ToolRuntime) -> str:
 
 @register_tool(AGENT_NAME, 2)
 @tool("yarn__get_app_containers")
-def yarn_get_app_containers(runtime: ToolRuntime) -> str:
+def yarn_get_app_containers(runtime: AgentToolRuntime) -> str:
     """
     (工具优先级：2)
     列出应用的所有容器：在哪台节点、退出码是多少。
@@ -779,7 +780,7 @@ def _resolve_java_source(base: Path, module_path: str) -> Path | str:
     return f"源码里没有 {module_path}{_legacy_hint(base)}"
 
 
-def _convert_code(runtime: ToolRuntime, module_path: str) -> tuple[bool, str | ToolResult]:
+def _convert_code(runtime: AgentToolRuntime, module_path: str) -> tuple[bool, str | ToolResult]:
     """
     将解析代码内容的过程提取为一个共有函数
     """
@@ -823,7 +824,7 @@ def _convert_code(runtime: ToolRuntime, module_path: str) -> tuple[bool, str | T
 
 @register_tool(AGENT_NAME, 3)
 @tool("code__list_modules")
-def code_list_modules(runtime: ToolRuntime) -> str:
+def code_list_modules(runtime: AgentToolRuntime) -> str:
     """
     (工具优先级：3)
     查看业务代码的目录结构
@@ -870,7 +871,7 @@ def code_list_modules(runtime: ToolRuntime) -> str:
 
 @register_tool(AGENT_NAME, 3)
 @tool("code__appearance")
-def code_appearance(runtime: ToolRuntime, module_path: str) -> str:
+def code_appearance(runtime: AgentToolRuntime, module_path: str) -> str:
     """
     (工具优先级：3)
     看作业代码的总体样貌 —— 不读全文就知道这是个什么作业
@@ -927,7 +928,7 @@ def code_appearance(runtime: ToolRuntime, module_path: str) -> str:
 @register_tool(AGENT_NAME, 3)
 @tool("code__read")
 def code_read(
-        runtime: ToolRuntime, module_path: str,
+        runtime: AgentToolRuntime, module_path: str,
         qualname: str = None, start_line: int = None,
         end_line: int = None
 ) -> str:
@@ -1002,7 +1003,7 @@ def code_read(
 @register_tool(AGENT_NAME, 3)
 @tool("code__grep")
 def code_grep(
-        runtime: ToolRuntime, pattern: str, module_path: str,
+        runtime: AgentToolRuntime, pattern: str, module_path: str,
         start_line: int = None, end_line: int = None,
         is_regex: bool = False, exclude_docstring: bool = False
 ) -> str:
@@ -1080,7 +1081,7 @@ def _commit_cmd_of(app_type: str, app_name: str) -> tuple[str, str]:
 @register_tool(AGENT_NAME, 4)
 @tool("job__restart")
 def job_restart(
-        runtime: ToolRuntime,
+        runtime: AgentToolRuntime,
         dry_run: bool = True,
         app_name: str | None = None,
         com_params: dict[str, Any] | None = None,
@@ -1557,7 +1558,7 @@ def _spark_task_rollup(tasks: dict) -> dict:
 
 @register_tool(AGENT_NAME, 2)
 @tool("spark__get_jobs")
-def spark_get_jobs(runtime: ToolRuntime) -> str:
+def spark_get_jobs(runtime: AgentToolRuntime) -> str:
     """
     (工具优先级：2)
     取 Spark 应用当前的 job 列表。
@@ -1599,7 +1600,7 @@ def spark_get_jobs(runtime: ToolRuntime) -> str:
 
 @register_tool(AGENT_NAME, 2)
 @tool("spark__get_stage")
-def spark_get_stage(runtime: ToolRuntime, stage_id: int) -> str:
+def spark_get_stage(runtime: AgentToolRuntime, stage_id: int) -> str:
     """
     (工具优先级：2)
     取一个 Spark stage 的详细指标。
@@ -1653,7 +1654,7 @@ def spark_get_stage(runtime: ToolRuntime, stage_id: int) -> str:
 
 @register_tool(AGENT_NAME, 2)
 @tool("spark__get_executors")
-def spark_get_executors(runtime: ToolRuntime) -> str:
+def spark_get_executors(runtime: AgentToolRuntime) -> str:
     """
     (工具优先级：2)
     取 Spark 应用的 executor 列表与指标。
@@ -1728,7 +1729,7 @@ def _flink_job_ids(app_id: str) -> Tuple[list, Optional[ToolResult], int]:
 
 @register_tool(AGENT_NAME, 2)
 @tool("flink__get_job")
-def flink_get_job(runtime: ToolRuntime, job_id: str = "") -> str:
+def flink_get_job(runtime: AgentToolRuntime, job_id: str = "") -> str:
     """
     (工具优先级：2)
     取 Flink job 的概览，以及它的算子（vertex）列表。
@@ -1784,7 +1785,7 @@ def flink_get_job(runtime: ToolRuntime, job_id: str = "") -> str:
 
 @register_tool(AGENT_NAME, 2)
 @tool("flink__get_vertex")
-def flink_get_vertex(runtime: ToolRuntime, vertex_id: str, job_id: str = "") -> str:
+def flink_get_vertex(runtime: AgentToolRuntime, vertex_id: str, job_id: str = "") -> str:
     """
     (工具优先级：2)
     取一个算子的子任务级指标、水位线和背压。
@@ -1860,7 +1861,7 @@ def flink_get_vertex(runtime: ToolRuntime, vertex_id: str, job_id: str = "") -> 
 
 @register_tool(AGENT_NAME, 2)
 @tool("flink__get_health")
-def flink_get_health(runtime: ToolRuntime, job_id: str = "") -> str:
+def flink_get_health(runtime: AgentToolRuntime, job_id: str = "") -> str:
     """
     (工具优先级：2)
     取 Flink job 的 checkpoint 记录和异常历史。
@@ -1930,7 +1931,7 @@ def flink_get_health(runtime: ToolRuntime, job_id: str = "") -> str:
 
 @register_tool(AGENT_NAME, 2)
 @tool("flink__get_taskmanagers")
-def flink_get_taskmanagers(runtime: ToolRuntime) -> str:
+def flink_get_taskmanagers(runtime: AgentToolRuntime) -> str:
     """
     (工具优先级：2)
     取 Flink 应用的 TaskManager 列表与堆内存水位。

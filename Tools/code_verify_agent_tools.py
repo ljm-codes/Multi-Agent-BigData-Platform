@@ -12,6 +12,7 @@ from typing import Any, Literal
 
 from langchain_core.tools import tool
 from langgraph.prebuilt import ToolRuntime
+from Tools.registry import AgentToolRuntime
 from langgraph.types import Command
 from pydantic import BaseModel, Field
 
@@ -327,7 +328,7 @@ def _verify_test_file(app_path: Path, app_type: str, p_file_path: Path) -> tuple
 
 @register_tool(AGENT_NAME, priority=1)
 @tool
-def get_project_list(runtime: ToolRuntime) -> str:
+def get_project_list(runtime: AgentToolRuntime) -> str:
     """
     获取该项目中所有文件的列表
     工具优先级：1
@@ -364,7 +365,7 @@ def get_project_list(runtime: ToolRuntime) -> str:
 @register_tool(AGENT_NAME, priority=1)
 @tool
 def get_code_file_info(
-        runtime: ToolRuntime,
+        runtime: AgentToolRuntime,
         file_path: str,
         get_type: Literal["class_hierarchy", "vars"] = "class_hierarchy"
 ) -> str:
@@ -415,7 +416,7 @@ def get_code_file_info(
 @register_tool(AGENT_NAME, priority=1)
 @tool
 def code_read(
-        runtime: ToolRuntime,
+        runtime: AgentToolRuntime,
         file_path: str,
         qualname: str,
         start_line: int | None = None,
@@ -499,7 +500,7 @@ def code_read(
 @register_tool(AGENT_NAME, priority=1)
 @tool
 def code_file_grep(
-        runtime: ToolRuntime,
+        runtime: AgentToolRuntime,
         file_path: str,
         pattern: str,
         start_line: int | None = None,
@@ -552,7 +553,7 @@ def code_file_grep(
 @register_tool(AGENT_NAME, priority=1)
 @tool
 def write_test_code(
-        runtime: ToolRuntime,
+        runtime: AgentToolRuntime,
         file_path: str,
         test_code: str
 ) -> str:
@@ -596,7 +597,7 @@ def write_test_code(
 @register_tool(AGENT_NAME, priority=1)
 @tool
 def change_test_code(
-        runtime: ToolRuntime, new_code: str,
+        runtime: AgentToolRuntime, new_code: str,
         file_path: str, start_idx: int,
         end_idx: int | None = None
 ) -> str:
@@ -670,7 +671,7 @@ def change_test_code(
 @register_tool(AGENT_NAME, priority=1)
 @tool
 def view_test_interval_code(
-        runtime: ToolRuntime, file_path: str,
+        runtime: AgentToolRuntime, file_path: str,
         start_idx: int, end_idx: int | None = None
 ) -> str:
     """
@@ -720,7 +721,7 @@ def view_test_interval_code(
 @register_tool(AGENT_NAME, priority=1)
 @tool
 def add_test_code(
-        runtime: ToolRuntime, file_path: str,
+        runtime: AgentToolRuntime, file_path: str,
         new_code: str, auto_wrap: bool = True
 ) -> str:
     """
@@ -769,7 +770,7 @@ def add_test_code(
 @register_tool(AGENT_NAME, priority=1)
 @tool
 def verify_test_code(
-        runtime: ToolRuntime,
+        runtime: AgentToolRuntime,
         file_path: str
 ) -> str:
     """
@@ -805,7 +806,7 @@ def verify_test_code(
 
 @register_tool(AGENT_NAME, priority=1)
 @tool
-def list_test_files(runtime: ToolRuntime) -> str:
+def list_test_files(runtime: AgentToolRuntime) -> str:
     """
     列出项目测试目录下的测试文件、行数和测试数量
     参数：无
@@ -848,7 +849,7 @@ def list_test_files(runtime: ToolRuntime) -> str:
 
 @register_tool(AGENT_NAME, priority=1)
 @tool
-def view_pom_content(runtime: ToolRuntime) -> str:
+def view_pom_content(runtime: AgentToolRuntime) -> str:
     """
     系统自动识别该项目中是否含有pom.xml文件，并返回其内容
     参数： 无
@@ -874,7 +875,7 @@ def view_pom_content(runtime: ToolRuntime) -> str:
 
 @register_tool(AGENT_NAME, priority=1)
 @tool
-def delete_test_code(runtime: ToolRuntime, file_path: str) -> str:
+def delete_test_code(runtime: AgentToolRuntime, file_path: str) -> str:
     """
     删除测试目录下的测试文件（只允许删除测试文件，不能删业务代码）
     参数：
@@ -939,7 +940,7 @@ def _outcome_text(outcome: Any, limit: int = 20000) -> str:
 @register_tool(AGENT_NAME, priority=8)
 @tool
 async def run_shallow(
-        runtime: ToolRuntime,
+        runtime: AgentToolRuntime,
         first_timeout: float = 300.0,
         flink_shallow_command: list[BusinessVerifyCommand] | None = None,
         spark_shallow_command: list[SparkTestCommand] | None = None,
@@ -986,7 +987,7 @@ async def run_shallow(
 @register_tool(AGENT_NAME, priority=9)
 @tool
 async def run_deep(
-        runtime: ToolRuntime,
+        runtime: AgentToolRuntime,
         code_summary: CodeSummary,
         flink_deep_command: list[DeepVerifyCommand] | None = None,
         spark_deep_command: list[SparkTestCommand] | None = None,
@@ -1035,7 +1036,7 @@ async def run_deep(
 
 @register_tool(AGENT_NAME, priority=1)
 @tool
-async def check_background_progress(runtime: ToolRuntime, sleep_time: int = 5) -> str:
+async def check_background_progress(runtime: AgentToolRuntime, sleep_time: int = 5) -> str:
     """
     查看当前后台深层任务的进度；sleep_time 秒后再查，避免直接等后台回流
     工具优先级：1（可与业务工具并行）

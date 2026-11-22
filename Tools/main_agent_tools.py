@@ -2,6 +2,7 @@ import json
 
 from langchain_core.tools import tool
 from langgraph.prebuilt import ToolRuntime
+from Tools.registry import AgentToolRuntime
 from langgraph.types import interrupt
 
 from SPO.main_agent_state_model import NeedAddInfo
@@ -70,7 +71,7 @@ def info_inquiry(need_add_info: NeedAddInfo) -> str:
 
 @register_tool(AGENT_NAME)
 @tool
-async def list_projects(runtime: ToolRuntime, keyword: str = "", limit: int = 20) -> str:
+async def list_projects(runtime: AgentToolRuntime, keyword: str = "", limit: int = 20) -> str:
     """
     作用：列出当前用户登记过的历史项目/任务，用来定位用户说的“之前那个项目/最开始的任务”。
     参数：

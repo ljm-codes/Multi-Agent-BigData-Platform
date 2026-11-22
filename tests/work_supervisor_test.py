@@ -313,6 +313,34 @@ class WorkSupervisorTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.runner_calls[0]["pipeline"],
                          ["analysis", "verify"])
 
+    async def test_request_action_blocked_by_open_gate(self):
+        async with AsyncSessionLocal() as session:
+            workspace = await session.scalar(select(WorkWorkspace).where(
+                WorkWorkspace.workspace_id == self.workspace_id))
+            workspace.project_date = "2030-01-01"
+            workspace.project_name = "gate-guard"
+            gate_id = str(uuid.uuid4())
+            session.add(WorkGate(
+                gate_id=gate_id, task_id=self.task_id, kind="verify_manual",
+                question="确认继续？", payload={"msg": "shallow"},
+                options=[], status="open",
+            ))
+            await session.commit()
+        result = await WorkSupervisor().request_action(
+            workspace_id=self.workspace_id, admin_id=1, action="verify")
+        self.assertFalse(result.get("ok"), result)
+        self.assertEqual(result.get("reason"), "gate_pending")
+        self.assertEqual(result.get("gate_id"), gate_id)
+        pending = await WorkSupervisor.find_open_gate(
+            1, thread_id=f"task:{self.task_id}:run:{self.run_id}:analysis")
+        self.assertIsNotNone(pending)
+        self.assertTrue(pending["worker_thread"])
+        self.assertEqual(pending["gate_id"], gate_id)
+        async with AsyncSessionLocal() as session:
+            count = len((await session.scalars(select(WorkTask).where(
+                WorkTask.workspace_id == self.workspace_id))).all())
+        self.assertEqual(count, 1)
+
     async def test_digest_projection_versions_and_no_summary(self):
         async def _make_run(attempt_no: int) -> str:
             run_id = str(uuid.uuid4())

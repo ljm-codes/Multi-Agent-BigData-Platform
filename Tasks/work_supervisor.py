@@ -28,7 +28,8 @@ from Tasks.work_checker import (
 )
 from Tasks.work_notice import add_notice, notice_service
 from Tasks.work_threads import (
-    analysis_thread_id, dev_thread_id, summary_thread_id, verify_thread_id,
+    analysis_thread_id, dev_thread_id, parse_worker_thread_id,
+    summary_thread_id, verify_thread_id,
 )
 from Tasks.work_watchdog import detect_cycle, trace_signature
 from Tools.alarm_sender import send_feishu_text
@@ -469,6 +470,13 @@ class WorkSupervisor:
         action = action if action in ("verify", "submit") else ""
         if not action:
             return {"ok": False, "reason": "bad_action"}
+        pending = await self.find_open_gate(
+            admin_id, workspace_id=workspace_id, thread_id=origin_thread_id)
+        if pending is not None:
+            return {
+                "ok": False, "reason": "gate_pending", **pending,
+                "message": "当前工作区有未答复的确认项，请先处理现有 gate，不要新建任务。",
+            }
         verified = reviewed = False
         submit_mode = ""
         now = _now()
@@ -879,6 +887,51 @@ class WorkSupervisor:
                 }
         except Exception as exc:  # noqa: BLE001
             logger.warning("查询任务失败：%s: %s", type(exc).__name__, exc)
+            return None
+
+    @staticmethod
+    async def find_open_gate(
+            admin_id: int, *, workspace_id: str | None = None,
+            thread_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """找当前作用域的 open gate：worker thread 前缀优先，其次 workspace，再其次 origin thread。"""
+        worker = parse_worker_thread_id(str(thread_id or ""))
+        if worker is None and not workspace_id and not thread_id:
+            return None
+        try:
+            async with AsyncSessionLocal() as session:
+                stmt = (select(WorkGate, WorkTask)
+                        .join(WorkTask, WorkTask.task_id == WorkGate.task_id)
+                        .where(WorkGate.status == "open",
+                               WorkTask.admin_id == int(admin_id)))
+                if worker is not None:
+                    stmt = stmt.where(WorkTask.task_id == worker[0])
+                elif workspace_id:
+                    stmt = stmt.where(WorkTask.workspace_id == workspace_id)
+                else:
+                    stmt = stmt.where(WorkTask.origin_thread_id == str(thread_id))
+                row = (await session.execute(
+                    stmt.order_by(WorkGate.created_at.desc()).limit(1)
+                )).first()
+                if row is None:
+                    return None
+                gate, task = row
+                run_id = gate.run_id or task.current_run_id
+                run = (await session.scalar(
+                    select(WorkRun).where(WorkRun.run_id == run_id)
+                )) if run_id else None
+                return {
+                    "task_id": task.task_id,
+                    "gate_id": gate.gate_id,
+                    "kind": gate.kind,
+                    "question": gate.question or "",
+                    "run_id": run_id,
+                    "task_status": task.status,
+                    "run_status": run.status if run is not None else None,
+                    "worker_thread": worker is not None,
+                }
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("查询 open gate 失败：%s: %s", type(exc).__name__, exc)
             return None
 
     @staticmethod

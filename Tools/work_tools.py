@@ -1,4 +1,4 @@
-"""router 的 work 工具：submit_task / list_tasks / get_task / ask_task / answer_gate。
+"""router 的 work 工具：submit_task / list_tasks / get_task / get_task_progress / ask_task / answer_gate。
 
 router 不直接碰 worker；这些工具只调 Supervisor 的接口。所有工具在 flag 关闭时返回
 disabled，正常不会出现在模型的工具列表里（`dispatch_chat` 按 flag 绑定）。
@@ -11,6 +11,7 @@ from typing import Any, Literal
 from langchain_core.messages import HumanMessage
 from langchain_core.tools import tool
 from langgraph.prebuilt import ToolRuntime
+from Tools.registry import AgentToolRuntime
 
 from SPO.main_agent_state_model import content_text
 from Tasks.project_registry import admin_id_of
@@ -30,7 +31,7 @@ def _disabled() -> str:
                   "message": "新任务通道未开启"})
 
 
-def _last_human(runtime: ToolRuntime) -> HumanMessage | None:
+def _last_human(runtime: AgentToolRuntime) -> HumanMessage | None:
     for message in reversed((runtime.state or {}).get("messages", [])):
         if isinstance(message, HumanMessage):
             return message
@@ -39,7 +40,7 @@ def _last_human(runtime: ToolRuntime) -> HumanMessage | None:
 
 @tool
 async def submit_task(
-        runtime: ToolRuntime,
+        runtime: AgentToolRuntime,
         task_title: str,
         task_goal: str,
         workspace_id: str = "",
@@ -84,6 +85,17 @@ async def submit_task(
     if action == "run" and not str(task_goal or "").strip():
         return _json({"ok": False, "reason": "missing_goal",
                       "message": "task_goal 不能为空"})
+
+    # 防绕过：当前工作区/会话（或 worker thread 前缀对应的任务）还有 open gate 时，
+    # 不允许 router 通过新建任务绕过验证/提交确认。
+    pending = await work_supervisor.find_open_gate(
+        admin_id, workspace_id=workspace_id or None, thread_id=thread_id)
+    if pending is not None:
+        return _json({
+            "ok": False, "accepted": False, "reason": "gate_pending",
+            **pending,
+            "message": "当前工作区/会话有未答复的确认项，请先处理现有 gate，不要新建任务。",
+        })
 
     existing = await work_registry.find_turn_task(thread_id, message_id)
     if existing:
@@ -185,7 +197,7 @@ async def submit_task(
 
 @tool
 async def list_tasks(
-        runtime: ToolRuntime, workspace_id: str = "", limit: int = 20,
+        runtime: AgentToolRuntime, workspace_id: str = "", limit: int = 20,
 ) -> str:
     """
     作用：列出当前用户的任务卡，用于让用户选择继续/查看哪个任务。
@@ -205,7 +217,7 @@ async def list_tasks(
 
 
 @tool
-async def get_task(runtime: ToolRuntime, task_id: str) -> str:
+async def get_task(runtime: AgentToolRuntime, task_id: str) -> str:
     """
     作用：读取一个任务卡、当前 run、未答 gate 和最新 summary。
     参数：
@@ -231,8 +243,53 @@ async def get_task(runtime: ToolRuntime, task_id: str) -> str:
 
 
 @tool
+async def get_task_progress(runtime: AgentToolRuntime, task_id: str) -> str:
+    """
+    作用：查看任务当前进度（用户问“现在到哪了/卡在哪里”时用）。
+    参数：
+        task_id：任务 id。
+    返回：JSON；task_status/status_reason/headline、run 状态/心跳/progress（step/phase/last_tool）、
+          未答 gate（gate_id/kind/question）、attempt。报告正文请用 ask_task。
+    """
+    if not architecture_enabled():
+        return _disabled()
+    admin_id = admin_id_of(getattr(runtime.context, "user_id", None))
+    if not admin_id:
+        return _json({"ok": False, "reason": "missing_admin"})
+    detail = await work_supervisor.get_task(task_id, admin_id)
+    if detail is None:
+        return _json({"ok": False, "reason": "task_not_found"})
+    task = detail.get("task") or {}
+    run = detail.get("run") or {}
+    gate = detail.get("gate") or {}
+    return _json({
+        "ok": True,
+        "task_id": task.get("task_id"),
+        "title": task.get("title") or "",
+        "task_status": task.get("status"),
+        "status_reason": task.get("status_reason") or "",
+        "headline": task.get("headline") or "",
+        "attempt": task.get("attempt"),
+        "max_attempts": task.get("max_attempts"),
+        "run": ({
+            "run_id": run.get("run_id"),
+            "status": run.get("status"),
+            "outcome": run.get("outcome"),
+            "attempt_no": run.get("attempt_no"),
+            "heartbeat_at": run.get("heartbeat_at"),
+            "progress": run.get("progress") or {},
+        } if run else None),
+        "gate": ({
+            "gate_id": gate.get("gate_id"),
+            "kind": gate.get("kind"),
+            "question": gate.get("question") or "",
+        } if gate else None),
+    })
+
+
+@tool
 async def ask_task(
-        runtime: ToolRuntime, task_id: str, question: str = "",
+        runtime: AgentToolRuntime, task_id: str, question: str = "",
         target: Literal["auto", "summary", "dev", "analysis", "verify"] = "auto",
 ) -> str:
     """
@@ -255,7 +312,7 @@ async def ask_task(
 
 @tool
 async def answer_gate(
-        runtime: ToolRuntime, gate_id: str,
+        runtime: AgentToolRuntime, gate_id: str,
         answer: str = "", answer_json: str = "",
 ) -> str:
     """
@@ -340,4 +397,6 @@ async def answer_gate(
     return _json(result)
 
 
-work_tools = [submit_task, list_tasks, get_task, ask_task, answer_gate]
+work_tools = [
+    submit_task, list_tasks, get_task, get_task_progress, ask_task, answer_gate,
+]
