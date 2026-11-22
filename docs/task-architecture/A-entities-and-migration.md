@@ -232,7 +232,7 @@ create table if not exists work.report
     kind       varchar(16) not null check (kind in ('dev', 'verify', 'analysis', 'summary')),
     content_md text        not null,         -- 直接存库；text 足够，不设存储列
     meta jsonb not null default '{}'::jsonb, -- anchors / tool_trace ids / artifacts
-    viewed_at  timestamptz,                  -- 达到已读条件的时间
+    viewed_at timestamptz,                   -- 达到已读条件的时间
     viewed_by  bigint,
     viewed_via varchar(16),                  -- ask_task / task_board
     read_ms    int,
@@ -342,24 +342,24 @@ create index if not exists idx_lease_expiry
 create table if not exists work.submit
 (
     id bigserial primary key,
-    submit_id      varchar(36)  not null unique,
-    task_id        varchar(36)  not null,
-    workspace_id   varchar(36)  not null,
-    run_id         varchar(36),
-    admin_id       bigint       not null,
-    app_type       varchar(16)  not null check (app_type in ('spark', 'flink')),
-    app_name       varchar(255) not null default '',
-    submit_mode    varchar(24)  not null
+    submit_id     varchar(36)  not null unique,
+    task_id       varchar(36)  not null,
+    workspace_id  varchar(36)  not null,
+    run_id        varchar(36),
+    admin_id      bigint       not null,
+    app_type      varchar(16)  not null check (app_type in ('spark', 'flink')),
+    app_name      varchar(255) not null default '',
+    submit_mode   varchar(24)  not null
         check (submit_mode in ('run', 'standalone_unverified',
                                'standalone_unreviewed', 'standalone_reviewed')),
-    operation_key  varchar(128),
-    command        text         not null default '',
-    verified       boolean      not null default false,
-    warned         boolean      not null default false,
-    gate_id        varchar(36),
-    submitted_by   bigint,
-    result         jsonb        not null default '{}'::jsonb,
-    created_at     timestamptz  not null default now(),
+    operation_key varchar(128),
+    command       text         not null default '',
+    verified      boolean      not null default false,
+    warned        boolean      not null default false,
+    gate_id       varchar(36),
+    submitted_by  bigint,
+    result jsonb not null default '{}'::jsonb,
+    created_at timestamptz not null default now(),
     constraint fk_submit_task foreign key (task_id)
         references work.task (task_id) on delete cascade,
     constraint fk_submit_workspace foreign key (workspace_id)
@@ -666,11 +666,11 @@ do nothing;
 
 ## 6. 删除 / 解绑生命周期
 
-| 操作    | 删                                                                 | 留                                                            |
-|-------|-------------------------------------------------------------------|--------------------------------------------------------------|
-| 删会话   | router 消息/checkpoint、会话 UI                                        | task/run/report/gate/notice/submit/memory、**worker thread**、turn 归属 |
-| 解绑任务  | worker thread/checkpoint、report、digest、gate、notice、submit、run、任务级 memory | 精简 task 卡（`archived_at` + 终态）、workspace 记录                   |
-| 解绑工作区 | 工作区下所有任务按上一条删明细/worker threads                                    | 每个 task 的精简卡 + 精简 workspace 记录（`archived_at`）；二次确认           |
+| 操作    | 删                                                                        | 留                                                                   |
+|-------|--------------------------------------------------------------------------|---------------------------------------------------------------------|
+| 删会话   | router 消息/checkpoint、会话 UI                                               | task/run/report/gate/notice/submit/memory、**worker thread**、turn 归属 |
+| 解绑任务  | worker thread/checkpoint、report、digest、gate、notice、submit、run、任务级 memory | 精简 task 卡（`archived_at` + 终态）、workspace 记录                          |
+| 解绑工作区 | 工作区下所有任务按上一条删明细/worker threads                                           | 每个 task 的精简卡 + 精简 workspace 记录（`archived_at`）；二次确认                  |
 
 解绑任务的执行顺序（先子后父）：
 

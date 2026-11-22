@@ -84,7 +84,8 @@ YARN 运行中的应用
 
 - **主调度只做调度**：`dis_chat` 不写代码；新任务通过 `submit_task` 工具交给 `TaskSupervisor`，提交后立即返回 ack。
 - **Router 不再强制结构化输出**：有 `tool_call` 就继续执行工具；没有 `tool_call` 的正文直接作为最终答复。CVA 仍按自己的工具链和中断运行。
-- **人工确认用 LangGraph `interrupt`**：worker 中断落到 `work.gate`，任务板/聊天面板答复后经 REST 写回并 `Command(resume=...)`；router 不代答。
+- **人工确认用 LangGraph `interrupt`**：worker 中断落到 `work.gate`，任务板/聊天面板答复后经 REST
+  写回并 `Command(resume=...)`；router 不代答。
 - **任务生命周期统一由 Supervisor 管理**：`TaskQueue` / `RunManager` / `GateManager` / `NoticeService` / `ReminderLoop` /
   `WatchdogScanner` / `Recovery` / `LeaseManager` / `CheckerScanner`。
 - **命令两阶段落库**：CVA 在提交确认前按项目源码生成参考命令，写入 `code.app_file_idx`（`idx_type=tmp`）；
@@ -343,7 +344,7 @@ python scripts/mock_backend.py   # 假后端，127.0.0.1:8010
 - 私有/特殊集群环境（`cluster_profiles`，仅供本管理员）：
 
   | 方法     | 路径                                                | 说明                       |
-        |--------|---------------------------------------------------|--------------------------|
+  |--------|---------------------------------------------------|--------------------------|
   | POST   | `/cluster/profiles`                               | 新建私有集群环境配置               |
   | GET    | `/cluster/profiles`                               | 环境列表                     |
   | GET    | `/cluster/profiles/{profile_id}`                  | 环境详情                     |
@@ -356,7 +357,7 @@ python scripts/mock_backend.py   # 假后端，127.0.0.1:8010
 - 公有集群资源（`cluster_resources` + 快照，`permission=2` 才可写）：
 
   | 方法     | 路径                                        | 说明           |
-        |--------|-------------------------------------------|--------------|
+  |--------|-------------------------------------------|--------------|
   | GET    | `/cluster/public`                         | 当前生效的公有资源配置  |
   | GET    | `/cluster/public/snapshots`               | 公有快照列表       |
   | PUT    | `/cluster/public/files/{filename}`        | 修改公有配置文件     |
@@ -370,7 +371,7 @@ python scripts/mock_backend.py   # 假后端，127.0.0.1:8010
 - 环境归档（`cluster_env_archives`，`permission=2`）：
 
   | 方法     | 路径                                        | 说明                      |
-        |--------|-------------------------------------------|-------------------------|
+  |--------|-------------------------------------------|-------------------------|
   | GET    | `/cluster/archives`                       | 归档列表                    |
   | GET    | `/cluster/archives/{archive_id}/download` | 下载归档（gzip）              |
   | DELETE | `/cluster/archives/{archive_id}`          | 删除归档                    |
@@ -381,7 +382,7 @@ python scripts/mock_backend.py   # 假后端，127.0.0.1:8010
 - 项目资源（把 profile / 公有配置物化到具体项目目录）：
 
   | 方法   | 路径                                                    | 说明                         |
-        |------|-------------------------------------------------------|----------------------------|
+  |------|-------------------------------------------------------|----------------------------|
   | POST | `/cluster/projects/{project_id}/materialize`          | 物化项目资源配置（选 profile / 公有快照） |
   | GET  | `/cluster/projects/{project_id}/resources`            | 查看项目已物化资源                  |
   | POST | `/cluster/projects/{project_id}/resources/replace`    | 替换 / 删除项目资源文件              |

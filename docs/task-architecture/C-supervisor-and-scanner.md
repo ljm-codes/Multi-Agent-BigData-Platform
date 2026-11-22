@@ -21,18 +21,18 @@
 
 ### 1.1 人派发新任务
 
-| 步  | 动作                                | 写库                                                                                          | 推送        |
-|----|-----------------------------------|---------------------------------------------------------------------------------------------|-----------|
-| 1  | 人话进 thread，router 归属              | `work.turn`                                                                                 | —         |
-| 2  | router 出 `dispatch` 命令            | —                                                                                           | —         |
-| 3  | 代码建卡/取既有卡，写归属                     | `work.task`（active）、`work.turn`（未消费 = inbox）                                                | WS 任务板    |
-| 4  | router 回话，本轮 END                  | —                                                                                           | SSE       |
-| 5  | supervisor 领任务：并发槽 + writer lease | `work.lease`、`work.run`（running，`env` 快照）、`task.status=running`、`attempt_no=task.attempt+1` | WS        |
-| 6  | 起 worker 私有图（pipeline）            | —                                                                                           | WS run 进度 |
-| 7  | 工具/模型步骤更新心跳/进度                    | `work.run.heartbeat_at/progress`                                                            | WS        |
-| 8  | run 结束：写报告/信封，按状态机迁移              | `work.report`、`work.run`、`work.task`                                                        | WS        |
+| 步  | 动作                                      | 写库                                                                                          | 推送        |
+|----|-----------------------------------------|---------------------------------------------------------------------------------------------|-----------|
+| 1  | 人话进 thread，router 归属                    | `work.turn`                                                                                 | —         |
+| 2  | router 出 `dispatch` 命令                  | —                                                                                           | —         |
+| 3  | 代码建卡/取既有卡，写归属                           | `work.task`（active）、`work.turn`（未消费 = inbox）                                                | WS 任务板    |
+| 4  | router 回话，本轮 END                        | —                                                                                           | SSE       |
+| 5  | supervisor 领任务：并发槽 + writer lease       | `work.lease`、`work.run`（running，`env` 快照）、`task.status=running`、`attempt_no=task.attempt+1` | WS        |
+| 6  | 起 worker 私有图（pipeline）                  | —                                                                                           | WS run 进度 |
+| 7  | 工具/模型步骤更新心跳/进度                          | `work.run.heartbeat_at/progress`                                                            | WS        |
+| 8  | run 结束：写报告/信封，按状态机迁移                    | `work.report`、`work.run`、`work.task`                                                        | WS        |
 | 9  | Supervisor 从 summary 投影 digest；写 notice | `work.digest`、`work.notice`                                                                 | WS 未读     |
-| 10 | 下一次 router 请求注入 notice            | —                                                                                           | SSE/WS    |
+| 10 | 下一次 router 请求注入 notice                  | —                                                                                           | SSE/WS    |
 
 ### 1.2 checker 提议
 

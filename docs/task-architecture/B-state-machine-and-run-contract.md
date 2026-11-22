@@ -340,12 +340,12 @@ thread，不落 `work.run`，不推进任务状态。
 
 `work.submit.submit_mode` 是唯一区分：
 
-| submit_mode | 场景 | 提交前 |
-|---|---|---|
-| `run` | 正常开发→验证后自动提交 | 无 |
-| `standalone_unverified` | 接口提交，无可用验证 | 警告 gate |
+| submit_mode             | 场景             | 提交前     |
+|-------------------------|----------------|---------|
+| `run`                   | 正常开发→验证后自动提交   | 无       |
+| `standalone_unverified` | 接口提交，无可用验证     | 警告 gate |
 | `standalone_unreviewed` | 接口提交，有验证但未达到已读 | 警告 gate |
-| `standalone_reviewed` | 接口提交，验证已读 | 直接提交 |
+| `standalone_reviewed`   | 接口提交，验证已读      | 直接提交    |
 
 “验证已读”只看最新 verify report 的 `viewed_at`：
 
@@ -541,12 +541,12 @@ supervisor 启动时：
 
 - 唯一权威：supervisor 的迁移函数。router 和 worker 都不写 `task.status`。
 - 旧写者收口（flag 打开时）：
-  - `finalize_turn`（`Tasks/work_registry.py:443`，由 `routers/ai_chat.py:189` 调）：只写 workspace
-    summary、verify_status、turn 终点；**不写 task.status**，不再自动建 task。
-  - `update_verification`（`Tasks/work_registry.py:331`，由 CVA `agent/code_verify_agent.py:2417` 调）：
-    CVA 作为 worker 只写 `workspace.verify_status` / 报告；**不写 task.status**；task 迁移由 supervisor
-    按信封做。
-  - `mark_missing`：只写 `workspace.status='missing'`；task 的 blocked 走 supervisor 迁移。
+    - `finalize_turn`（`Tasks/work_registry.py:443`，由 `routers/ai_chat.py:189` 调）：只写 workspace
+      summary、verify_status、turn 终点；**不写 task.status**，不再自动建 task。
+    - `update_verification`（`Tasks/work_registry.py:331`，由 CVA `agent/code_verify_agent.py:2417` 调）：
+      CVA 作为 worker 只写 `workspace.verify_status` / 报告；**不写 task.status**；task 迁移由 supervisor
+      按信封做。
+    - `mark_missing`：只写 `workspace.status='missing'`；task 的 blocked 走 supervisor 迁移。
 - 消费方：`project_status_of` / `v_task_card` / `v_workspace_queue` 读 task.status。项目列表改成从
   supervisor 维护的最新 task 状态投影；chat-only 轮次不产生任何 task 状态。
 - 这不是“两套后台链路”的边角：新链路 dispatch 不再 interrupt，`finalize_turn` 默认会把刚建的任务
@@ -559,8 +559,14 @@ supervisor 启动时：
 - ack：
 
 ```json
-{"accepted": true, "task_id": "...", "workspace_id": "...",
- "status": "queued | running", "queue_pos": 1, "reason": null}
+{
+  "accepted": true,
+  "task_id": "...",
+  "workspace_id": "...",
+  "status": "queued | running",
+  "queue_pos": 1,
+  "reason": null
+}
 ```
 
 - `accepted` 以 DB 行为准；`wait_started` 只做 1~2 秒快路径，超时返回 `queued`，不是失败。
