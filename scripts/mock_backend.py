@@ -155,8 +155,7 @@ async def chat_stream(request: Request):
             "thread_id": thread_id,
             "output_msg": "任务已经派给 data_analysis，正在生成 Spark 代码。",
             "out_time": now_iso(),
-            "metadata": {"thread_action": "continue"},
-            "thread_action": "continue",
+            "metadata": {},
             "project_dir": PROJECT_DIR,
         })
 
@@ -175,7 +174,6 @@ async def resume():
         "output_msg": "已确认，继续执行深层测试。",
         "out_time": now_iso(),
         "metadata": {},
-        "thread_action": "continue",
         "interrupted": False,
         "project_dir": None,
     })

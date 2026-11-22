@@ -17,7 +17,6 @@ from uuid import uuid4
 
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import tool
-from langgraph.prebuilt import ToolRuntime
 from Tools.registry import AgentToolRuntime
 from langgraph.types import Command, interrupt
 
@@ -882,7 +881,7 @@ def info_inquiry(need_add_info: NeedAddInfo) -> str:
     out_dict["info_inquiry"] = inquiry_list
     answer = interrupt(out_dict)  # 用户将会返回 list({"question", "reply"})
     if not isinstance(answer, list):
-        return "用户返回了错误的信息，请再次调用该工具，或者直接调用`DevelopAgentOutState`工具进行询问"
+        return "用户返回了错误的信息，请再次调用该工具，或者直接用文字向用户追问"
 
     human_answer = []
     for an in answer:

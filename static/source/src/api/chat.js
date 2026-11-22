@@ -43,9 +43,6 @@ function dispatch({ event, data }, handlers) {
     case 'interrupt':
       handlers.onInterrupt?.(data)
       break
-    case 'thread_switch':
-      handlers.onThreadSwitch?.(data)
-      break
     case 'done':
       handlers.onDone?.(data)
       break

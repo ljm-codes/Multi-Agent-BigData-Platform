@@ -8,7 +8,7 @@ Multi-Agent BigData Platform（多智能体大数据平台）
 
 9 个用例、六维评分、逐例证据与限制说明：
 
-[system_eval_docs/system-eval-report-2026-11-08.md](system_eval_docs/system-eval-report-2026-11-08.md)
+~~[system_eval_docs/system-eval-report-2026-11-08.md](system_eval_docs/system-eval-report-2026-11-08.md)~~ **框架已更改，该报告已过期**
 
 ## 项目介绍
 
@@ -39,30 +39,33 @@ Multi-Agent BigData Platform 是一个以 `Agent` 为主、`大数据` 为背景
 
 ## 架构与思想
 
-![项目架构总图（手绘）](./imgs/Multi-agent-BigData-Platform-总图.drawio.png)
+![逻辑架构图](./imgs/Multi-agent-BigData-Platform-逻辑架构图.drawio.png)
 
-### 开发链路
+### 任务生命周期（当前实现）
 
-![对应的开发链路图（手绘）](./imgs/Multi-agent-BigData-Platform-主图.drawio.png)
-
+```text
+用户消息 / 任务板 / checker
+  → router（submit_task 工具）
+  → TaskSupervisor（work.task / run / lease / gate / notice）
+  → Worker 私有图
+       Flink: Dev → CVA Verify → Summary
+       Spark: Analysis → CVA Verify → Summary
+  → 报告 / gate / notice
+  → 任务板或聊天面板；gate 通过 POST /task/gates/{id}/answer 恢复
 ```
-用户消息                              运维 Agent handover
-  └─ handler（is_ops=true 时不进 dis_chat，直接进开发节点）
-      ├─ dis_chat                    主调度：意图判断与任务派发，强制结构化输出
-      │   ├─ data_develop            Java + Flink：写代码 / 修代码 / 登记提交信息
-      │   └─ data_analysis           Python + Spark：写代码 / 修代码 / 登记提交信息
-      └─ data_develop / data_analysis（运维转交：项目已存在，按 task_list 修复）
-          └─ 语法检查                  mvn compile / compile()，失败打回（最多 4 次）
-              └─ code_verify 子图（status：preliminary → shallow → deep → done）
-                  ├─ 浅层测试         验证业务结果；连续失败 3 次直接交 work_end 终止
-                  ├─ 人工确认         interrupt：允许 / 拒绝 / 强制终止
-                  ├─ 深层测试         验证健壮性；超时转后台，由感知层回流后继续
-                  └─ 收尾             提交确认 interrupt（is_submit=true 时）→ 父图 dis_chat（运维转交直接 work_end）
-```
+
+- router 只负责理解意图和调用 `submit_task`；提交后立即返回 ack，不等待 run 完成。
+- 每个 task/run 在独立 worker thread 执行，和聊天会话不共享 invocation。
+- 验证/提交/追问等人工确认以 `work.gate` 呈现；任务板和聊天面板都能处理，只有 REST 答复会写回 gate。
+- 任务板、通知和任务状态通过 `/task` REST + WebSocket 推送。
+
+### 架构设计文档
+
+- [A. 实体、表结构与迁移](docs/task-architecture/A-entities-and-migration.md)
+- [B. 状态机、Run 契约与 Gate](docs/task-architecture/B-state-machine-and-run-contract.md)
+- [C. Supervisor 事件流与扫描器](docs/task-architecture/C-supervisor-and-scanner.md)
 
 ### 运维链路
-
-![对应的运维链路图（手绘）](./imgs/Multi-agent-BigData-Platform-ops图.drawio.png)
 
 ```
 YARN 运行中的应用
@@ -79,14 +82,16 @@ YARN 运行中的应用
 
 ### 几个关键设计
 
-- **主调度不写代码**：`dis_chat` 只输出「派给谁、任务是什么」，避免上下文膨胀和越权。
-- **强制结构化输出**：调度与质检都绑定 Pydantic 模型，必须调用工具返回结果，不解析自由文本。
-- **人工确认用 LangGraph `interrupt`**：图在节点中间停住，前端拿到 payload 后决定继续、打回或终止。
+- **主调度只做调度**：`dis_chat` 不写代码；新任务通过 `submit_task` 工具交给 `TaskSupervisor`，提交后立即返回 ack。
+- **Router 不再强制结构化输出**：有 `tool_call` 就继续执行工具；没有 `tool_call` 的正文直接作为最终答复。CVA 仍按自己的工具链和中断运行。
+- **人工确认用 LangGraph `interrupt`**：worker 中断落到 `work.gate`，任务板/聊天面板答复后经 REST 写回并 `Command(resume=...)`；router 不代答。
+- **任务生命周期统一由 Supervisor 管理**：`TaskQueue` / `RunManager` / `GateManager` / `NoticeService` / `ReminderLoop` /
+  `WatchdogScanner` / `Recovery` / `LeaseManager` / `CheckerScanner`。
 - **命令两阶段落库**：CVA 在提交确认前按项目源码生成参考命令，写入 `code.app_file_idx`（`idx_type=tmp`）；
   自动提交成功后再用实际命令覆盖（`idx_type=brief`）。手动修改 / 提交在项目页完成。
-- **两层测试**：浅层验证业务结果，深层验证抗造；深层超时用 `TaskSupervisor` 移交后台，完成后由感知层把结果送回原会话。
-- **运维转交复用开发链路**：`handover` 不经过 `dis_chat`，按 `app_type` 直接进 `data_develop` / `data_analysis`；开发线程
-  id 固定为 `ops:{运维session_id}`，验证结束后回到父图 `work_end`，不回到对话。
+- **两层测试**：浅层验证业务结果，深层验证抗造；深层需要人工确认/后台续跑时通过 `work.gate` 呈现，不阻塞聊天。
+- **运维转交复用开发链路**：`handover` 由运维循环直接进开发/分析 worker，不经过 router；开发线程
+  id 固定为 `ops:{运维session_id}`，验证结束后回到 `work_end`，不回到对话。
 - **转交期间应用锁不释放**：运维运行记录保持 `PAUSED`、`app_leases` 保留，新任务不能接管；开发流程跑到 `work_end`
   后才写回 `log.agent_runs` 并解锁。深层测试转后台的那一轮不结算，等感知层回流跑完再结算。
 - **旁挂部署**：平台不装在大数据节点上，所有集群操作都走 REST / SSH / WebHDFS。
@@ -97,8 +102,8 @@ YARN 运行中的应用
   Mermaid 只在消息流式结束后渲染，避免每个 token 重建 SVG；人工确认面板里的“流程图”同样生效。
   人工确认前，后端用 `merman` 校验 CVA 产出的 `mermaid_flowgraph` 并做确定性修复；修不好回模型重修一次，
   仍失败则省略图并提示。前端保留一次保守修复作为其它来源的兜底，修不好则保留源码并标红。
-- **打字机**：后端把最终 `output_msg` 按 6 字/30ms 分帧推送（`routers/ai_chat.py::_final_frames`），
-  前端收到即追加；改节奏调 `_final_frames` 的 `chars` / `delay`。
+- **流式输出**：LangGraph v3 的 `message.text` 按 token delta 推送，`routers/ai_chat.emit_message`
+  边收边发 SSE；前端 `appendToken` 直接追加，不再做前端打字机。非流式收尾仍可用 `_final_frames` 兜底。
 - **长任务状态**：等待模型或工具执行时，气泡会显示 `正在生成… Ns`；分析/开发 Agent 发出工具调用时显示
   `正在调用工具：xxx`，避免看起来像卡死。
 - **会话历史**：root `messages` 就是用户可见的对话记录；分析和开发 Agent 的最终输出、`work_end` 的最终回复都会写回
@@ -107,7 +112,6 @@ YARN 运行中的应用
 - **刷新保持会话**：当前 `thread_id` 存在浏览器 `localStorage` 的 `last_thread_id`，刷新会自动回到上次打开的会话。
 - **IDE 打开**：`open_app` 优先使用 JetBrains 的 `*64.exe`（避免 `.BAT` 在带空格路径下被 cmd 拆坏），
   Windows 记事本优先 `System32\notepad.exe`；代码片段链接使用绝对路径并做 URL 编码。
-- **调试**：`tests/typewriter_demo.html` 是独立的打字机参数实验页，可手工对比“后端分帧”和“前端逐字”的效果。
 
 ### 运维看板
 
@@ -124,16 +128,15 @@ YARN 运行中的应用
 ### 项目管理
 
 - 入口 `/project`（登录即可；后端按 `admin_id` 过滤，只能看到自己的项目）。列表支持应用类型、项目状态、验证状态
-  筛选和分页，数据来自 `public.admin_project`。
+  筛选和分页，数据来自 `work.workspace` / `work.task` 投影；对外 `project_id` 就是 `workspace_id`。
 - “命令”弹窗读取 `code.app_file_idx` 里该项目最近一条命令：
     - `idx_type=tmp`：提交确认前生成的参考命令；`idx_type=brief`：打包 / 提交后的实际命令。
     - 手动修改会存回 `tmp`；提交成功后置为 `brief`。
     - 提交会直接 SSH 到 `hadoop.yarn.manager` 的主机执行，返回退出码和输出末尾 40 行。
     - 提交接口只做结构校验（程序名、shell 控制符）；命令引用的 HDFS 文件、Flink jar 是否已上传 / 打包由用户负责。
-- “删除”要求相关会话（`admin_thread`）和会话片段（`admin_project_conversation`）都为空；满足后删除项目、
-  会话片段和命令存档三张表。会话删除仍走聊天页的 `/ai/thread/delete`，项目页只做守卫。
-  绕过接口直接删 `admin_project` 时，`code.app_file_idx` 的外键只会把 `project_id` 置空，命令存档仍保留给运维；
-  接口删除才会显式删命令行。`cluster_env` 挂在 `project_id` 上的资源按已有外键级联 / 置空。
+- “删除”要求相关会话（`admin_thread`）为空；满足后删除 `work.workspace/task/turn/memory/lease` 与
+  `code.app_file_idx` 命令存档。会话删除仍走聊天页的 `/ai/thread/delete`，项目页只做守卫。
+  `cluster_env` 挂在 `project_id` 上的资源按已有外键级联 / 置空。
 
 ## 技术栈
 
@@ -154,7 +157,9 @@ Python 3.12，Node 18+。
 ```text
 .
 ├── agent/                  各 Agent 的图定义与提示词
-│   ├── develop_main_agent.py   主图：handler → dis_chat / 运维直进 → 子 Agent → 质检 → work_end
+│   ├── develop_main_agent.py   router 主图：submit_task / 运维直进 / 后台 CVA 回流
+│   ├── work_worker_graph.py    任务 worker 私有图：dev/analysis → verify → summary
+│   ├── work_summary_agent.py   任务级 summary 报告
 │   ├── data_develop_agent.py   Java + Flink 开发 Agent
 │   ├── data_analysis_agent.py  Python + Spark 分析 Agent
 │   ├── code_verify_agent.py    质检子图（浅层/深层/人工/提交）
@@ -164,18 +169,20 @@ Python 3.12，Node 18+。
 ├── cluster_resources/        公有集群环境资源配置（已.gitignore，建议存放集群中常用的配置文件，如`hdfs-site.xml`, `yarn-site.xml`等）
 ├── cluster_env_archives/     集群环境档案，记录已经被归档的配置文件，用于后续的查看与恢复（已.gitignore，并不常用）
 ├── cluster_profiles/         私有/特殊集群环境资源配置，用于处理特有场景的配置（已.gitignore，只能通过API进行存放、设置）
-├── middleware/             模型调用洋葱链、后台结果感知
-├── Tasks/                  后台任务总线、感知器、JWT 密钥轮换、dev_handover（运维转交运行器）
-├── Tools/                  工具集：代码读写、命令执行、SSH、各类 checker、飞书告警
-├── SPO/                    状态模型、数据库模型、统一响应信封
-├── routers/                HTTP 层：ai_chat / ops_control / manager / open_app / summary_project / start_file
+├── middleware/             模型调用洋葱链、任务事件尾部注入、后台结果感知
+├── Tasks/                  work supervisor/registry、gate/notice/watchdog、后台任务总线、JWT 密钥轮换
+├── Tools/                  工具集：代码读写、命令执行、SSH、各类 checker、task WS、飞书告警
+├── SPO/                    状态模型、数据库模型（含 work.*）、统一响应信封
+├── routers/                HTTP 层：ai_chat / task_board / ops_control / manager / open_app / summary_project / start_file
 ├── load_config/            config.yaml 解析与占位符替换
-├── scripts/                init_admin.py、mock_backend.py
+├── scripts/                init_admin.py、migrate_work_schema.py、mock_backend.py
 ├── static/source/          前端源码（Vue3 + Vite）
 ├── static/dist/            前端构建产物（后端直接托管）
-├── sql/postgresql.sql      建库建表脚本
+├── sql/main_run.sql        统一建库入口（包含 work.sql / cluster_env*.sql）
+├── sql/work.sql            work schema：workspace/task/run/report/gate/notice/turn/lease
+├── docs/task-architecture/ A/B/C 架构设计稿（实体迁移、状态机/Run 契约、Supervisor/Scanner）
 ├── tests/                  端到端脚本与集群验证脚本；tests/O&M 是运维 Agent 离线用例（不是 pytest）
-├── main.py                 FastAPI 应用、中间件、图初始化、开发图 runner 注入
+├── main.py                 FastAPI 应用、中间件、主图初始化、TaskSupervisor/worker 启停
 └── run.py                  启动入口
 ```
 
@@ -211,9 +218,9 @@ cp config.yaml.template config.yaml   # 改数据库、集群地址、模型参�
 psql -U postgres -f sql/main_run.sql
 ```
 
-`log.checker_log`、`log.agent_runs`、`public.app_leases`、`code.app_file_idx`（命令 + 源码索引）、
-`admin_project` / `admin_project_conversation`、`admin_info`、`admin_thread`、`log.recommend_approval_log`
-等表都由这个脚本创建；LangGraph 的 `checkpoints` / `store` 表由程序启动时自动建。
+`work.workspace/task/run/report/gate/notice/turn/lease`、`log.checker_log`、`log.agent_runs`、
+`public.app_leases`、`code.app_file_idx`（命令 + 源码索引）、`admin_info`、`admin_thread`、
+`log.recommend_approval_log` 等表都由这个脚本创建；LangGraph 的 `checkpoints` / `store` 表由程序启动时自动建。
 
 ### 3. 安装 Python 依赖
 

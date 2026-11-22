@@ -77,10 +77,6 @@ class ChatResponse(BaseModel):
     output_msg: str = ""
     out_time: datetime | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
-    thread_action: Literal["continue", "new_task"] = "continue"
-    thread_title: str | None = None
-    # new_task 时旧会话 id；前端据此删除旧窗口里的乐观消息
-    previous_thread_id: str | None = None
     interrupted: bool = False
     interrupt: Any = None
     # 本轮对应的项目目录（tmp_code/{app_type}/{date}/{project_name}），没有就是 None
@@ -270,8 +266,6 @@ def _response(result: dict, thread_id: str, **extra: Any) -> RouteResponse:
         "output_msg": "" if interrupted else result.get("output_msg", ""),
         "out_time": result.get("out_time"),
         "metadata": metadata,
-        "thread_action": metadata.get("thread_action", "continue"),
-        "thread_title": metadata.get("thread_title"),
         "interrupted": interrupted,
         "interrupt": jsonable_encoder(result.get("__interrupt__")),
         "project_dir": _project_dir(metadata, result),
@@ -285,24 +279,13 @@ def _sse(event: str, data: Any) -> str:
     return f"event: {event}\ndata: {json.dumps(jsonable_encoder(data), ensure_ascii=False)}\n\n"
 
 
-def _done_payload(
-        output: dict,
-        thread_id: str,
-        *,
-        thread_action: str = "continue",
-        thread_title: str | None = None,
-        previous_thread_id: str | None = None,
-) -> dict:
+def _done_payload(output: dict, thread_id: str) -> dict:
     metadata = output.get("metadata") or {}
     return {
         "thread_id": thread_id,
         "output_msg": output.get("output_msg", ""),
         "out_time": output.get("out_time"),
         "metadata": metadata,
-        "thread_action": thread_action if thread_action != "continue"
-        else metadata.get("thread_action", "continue"),
-        "thread_title": thread_title or metadata.get("thread_title"),
-        "previous_thread_id": previous_thread_id,
         "project_dir": _project_dir(metadata, output),
     }
 
@@ -353,26 +336,6 @@ def _stream_agent_key(message: Any, subgraph: Any = None) -> str | None:
     return None
 
 
-def _agent_from_dispatch(output: Any) -> str | None:
-    """从 dis_chat 的结构化输出里读出本轮下发给了谁；v3 的 model 消息本身没有 agent tag。"""
-    for call in (getattr(output, "tool_calls", None) or []):
-        args = call.get("args") if isinstance(call, dict) else getattr(call, "args", None)
-        if not isinstance(args, dict):
-            continue
-        for info in (args.get("send_info_list") or []):
-            if not isinstance(info, dict):
-                continue
-            send_to = info.get("send_to")
-            if send_to in ("data_analysis", "data_develop", "code_verify"):
-                return send_to
-            app_type = info.get("app_type")
-            if app_type == "spark":
-                return "data_analysis"
-            if app_type == "flink":
-                return "data_develop"
-    return None
-
-
 async def _stream_user_turn(graph: Any, thread_id: str, user_id: str, payload: Any, ctx: dict,
                             *, resume: bool = False):
     """v3 event streaming：自动消费子图消息，CVA 也能出现在 SSE 里。"""
@@ -392,7 +355,6 @@ async def _stream_user_turn(graph: Any, thread_id: str, user_id: str, payload: A
         verification_queue = verification_registry.subscribe()
         last_tool_by_agent: dict[str, str] = {}
         seen_messages: set[str] = set()
-        current_agent: str | None = None
         # 流式阶段的按 Agent 用量：Agent 切换（即上一个 Agent 完成）就推一次
         usage_by_agent: dict[str, dict[str, Any]] = {}
         usage_meta = {"provider": "", "model": ""}
@@ -408,18 +370,37 @@ async def _stream_user_turn(graph: Any, thread_id: str, user_id: str, payload: A
             }
 
         async def emit_message(message: Any, subgraph: Any = None) -> None:
-            nonlocal current_agent, usage_last_agent
+            nonlocal usage_last_agent
             node = str(getattr(message, "node", "") or "")
             if subgraph is not None and node in {"ver_handler", "__start__", "start"}:
                 # CVA 子图的输入消息（原任务 + 开发者回复）不重复塞进 code_verify 气泡
                 return
             agent = _stream_agent_key(message, subgraph)
-            # 先把 text 消费掉，避免 v3 投影背压；Human/Tool 消息随后丢掉
+            msg_id = str(getattr(message, "message_id", "") or id(message))
+            duplicate = msg_id in seen_messages
+            if not duplicate:
+                seen_messages.add(msg_id)
+            # 输入/工具/收尾节点不发正文；模型节点必须在 text 迭代里直接转发 delta，
+            # 不能先聚合成 text_parts 再逐条补发，否则用户要等整段生成完才看到字。
+            skip_text = node in {"handler", "tool", "tools", "work_end",
+                                 "ver_handler", "__start__", "start", "__end__"}
+            stream_text = not duplicate and bool(agent) and not skip_text
             text_parts: list[str] = []
+            if stream_text:
+                await event_queue.put(("update", {
+                    "thread_id": thread_id, "node": agent, "agent": agent,
+                    "ns": [], "phase": "llm_start",
+                }, None))
             try:
                 async for delta in message.text:
-                    if delta:
-                        text_parts.append(delta)
+                    if not delta:
+                        continue
+                    text_parts.append(delta)
+                    if stream_text:
+                        await event_queue.put(("token", {
+                            "thread_id": thread_id, "node": agent, "agent": agent,
+                            "ns": [], "content": delta,
+                        }, None))
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -430,24 +411,14 @@ async def _stream_user_turn(graph: Any, thread_id: str, user_id: str, payload: A
                 raise
             except Exception:
                 output = None
-            if getattr(message, "node", None) == "dis_chat":
-                dispatched = _agent_from_dispatch(output)
-                if dispatched:
-                    current_agent = dispatched
-            if agent is None and subgraph is None and getattr(message, "node", None) == "model":
-                # create_agent 内部的模型消息 node 是 "model"，没有 agent tag；
-                # 用最近一次 dis_chat 的结构化输出补上归属。
-                agent = current_agent
             if not isinstance(output, AIMessage):
                 return
             # CVA 收尾回传父图的 AIMessage 名字是 ver:xxx；把它归到 code_verify，
             # 否则它的工具轨迹会被当成“没有归属的 Agent”堆到顶部
             if agent is None and str(getattr(output, "name", "") or "").startswith("ver:"):
                 agent = "code_verify"
-            msg_id = str(getattr(message, "message_id", "") or id(message))
-            if msg_id in seen_messages:
+            if duplicate:
                 return
-            seen_messages.add(msg_id)
 
             # ---- 按 Agent 累计用量；Agent 一换就把上一个 Agent 的用量推给前端 ----
             usage_agent = agent
@@ -455,7 +426,7 @@ async def _stream_user_turn(graph: Any, thread_id: str, user_id: str, payload: A
                 if node == "dis_chat":
                     usage_agent = "dis_chat"
                 elif node == "model":
-                    usage_agent = current_agent or "dis_chat"
+                    usage_agent = "dis_chat"
                 elif subgraph is not None:
                     usage_agent = "code_verify"
             if usage_agent and getattr(output, "usage_metadata", None):
@@ -475,19 +446,21 @@ async def _stream_user_turn(graph: Any, thread_id: str, user_id: str, payload: A
                 return
             if text_parts:
                 ctx["last_ai_text"] = "".join(text_parts)
-                await event_queue.put(("update", {
-                    "thread_id": thread_id, "node": agent, "agent": agent,
-                    "ns": [], "phase": "llm_start",
-                }, None))
-                for delta in text_parts:
-                    await event_queue.put(("token", {
+                if not stream_text and not skip_text:
+                    # 只有 output 才能确定归属的消息（如 ver: 收尾），在收尾后补一次整段
+                    await event_queue.put(("update", {
                         "thread_id": thread_id, "node": agent, "agent": agent,
-                        "ns": [], "content": delta,
+                        "ns": [], "phase": "llm_start",
                     }, None))
+                    for delta in text_parts:
+                        await event_queue.put(("token", {
+                            "thread_id": thread_id, "node": agent, "agent": agent,
+                            "ns": [], "content": delta,
+                        }, None))
             # tool_calls 在 output 里是完整的；在工具真正执行前推一次状态即可
             for call in (getattr(output, "tool_calls", None) or []):
                 name = call.get("name") if isinstance(call, dict) else getattr(call, "name", None)
-                if not name or name in {"VerifyAgentOutClass", "DevelopAgentOutState"}:
+                if not name or name == "VerifyAgentOutClass":
                     continue
                 if last_tool_by_agent.get(agent) == name:
                     continue
@@ -675,46 +648,6 @@ async def chat_stream(req: ChatRequest, request: Request) -> StreamingResponse:
             return
 
         output = ctx["output"] or {}
-        metadata = output.get("metadata") or {}
-        if metadata.get("thread_action") == "new_task":
-            new_thread_id = _new_thread_id(req.user_id)
-            request_text = metadata.get("request_text") or req.message
-            failure = await _ensure_thread(
-                new_thread_id, admin_id, metadata.get("thread_title") or request_text)
-            if failure:
-                code, msg = failure
-                yield _sse("error", {
-                    "thread_id": new_thread_id, "detail": msg, "status": code,
-                })
-                return
-            yield _sse("thread_switch", {
-                "previous_thread_id": thread_id,
-                "thread_id": new_thread_id,
-                "thread_title": metadata.get("thread_title"),
-            })
-            ctx2: dict[str, Any] = {"output": {}, "interrupted": False}
-            async for event, data in _stream_user_turn(
-                    graph, new_thread_id, req.user_id, {"input_msg": request_text}, ctx2):
-                yield _sse(event, data)
-                if event == "error":
-                    return
-            if ctx2["interrupted"]:
-                return
-            if not _final_already_streamed(ctx2, ctx2["output"] or {}):
-                async for event, data in _final_frames(
-                        (ctx2["output"] or {}).get("output_msg", ""), new_thread_id):
-                    yield _sse(event, data)
-            payload = _done_payload(
-                ctx2["output"], new_thread_id,
-                thread_action="new_task",
-                thread_title=metadata.get("thread_title"),
-                previous_thread_id=thread_id,
-            )
-            payload["usage"] = ctx2.get("usage")
-            payload["usage_total"] = ctx2.get("usage_total")
-            yield _sse("done", payload)
-            return
-
         if not _final_already_streamed(ctx, output):
             async for event, data in _final_frames(output.get("output_msg", ""), thread_id):
                 yield _sse(event, data)
@@ -755,29 +688,6 @@ async def chat(req: ChatRequest, request: Request) -> RouteResponse:
     await _finalize_project_turn(graph, thread_id, req.user_id, _is_interrupted(result))
     if _is_interrupted(result):
         return _response(result, thread_id, usage=usage["turn"], usage_total=usage["total"])
-
-    metadata = result.get("metadata") or {}
-    if metadata.get("thread_action") == "new_task":
-        # 旧 thread 有未消费的后台任务：换新 thread，用用户原话重跑
-        new_thread_id = _new_thread_id(req.user_id)
-        request_text = metadata.get("request_text") or req.message
-        failure = await _ensure_thread(
-            new_thread_id, admin_id, metadata.get("thread_title") or request_text)
-        if failure:
-            code, msg = failure
-            return RouteResponse.error(msg=msg, code=code)
-        new_result = await _run_user_turn(graph, new_thread_id, req.user_id, {"input_msg": request_text})
-        new_usage = await _usage_payload(graph, new_thread_id)
-        await _finalize_project_turn(graph, new_thread_id, req.user_id, _is_interrupted(new_result))
-        return _response(
-            new_result,
-            new_thread_id,
-            thread_action="new_task",
-            thread_title=metadata.get("thread_title"),
-            previous_thread_id=thread_id,
-            usage=new_usage["turn"],
-            usage_total=new_usage["total"],
-        )
 
     return _response(result, thread_id, usage=usage["turn"], usage_total=usage["total"])
 

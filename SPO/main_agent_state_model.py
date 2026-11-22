@@ -283,10 +283,6 @@ class WorkEndState(TypedDict):
     app_type: NotRequired[Literal["spark", "flink"]]
     date: NotRequired[str]
     project_name: NotRequired[str]
-    # dispatch 在同一轮判断出的线程动作；new_task 时由调用层开新 thread
-    thread_action: NotRequired[Literal["continue", "new_task"]]
-    thread_title: NotRequired[str]
-    request_text: NotRequired[str]
     verification: NotRequired[Any]
     usage_metadata: NotRequired[dict[str, Any]]
     response_metadata: NotRequired[dict[str, Any]]

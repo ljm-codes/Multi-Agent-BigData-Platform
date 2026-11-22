@@ -290,6 +290,9 @@ async def lifespan(api: FastAPI):
                 work_supervisor.set_runner(run_worker)
                 work_supervisor_ready = await work_supervisor.start()
                 logger.info("WorkSupervisor %s", "已启动" if work_supervisor_ready else "未启动")
+            else:
+                # flag 是启动期配置：运行中改 YAML 不会热停 supervisor，必须重启
+                logger.info("task_architecture.enabled=false：跳过 WorkSupervisor 与 worker 图")
         except Exception as exc:  # noqa: BLE001
             logger.error("WorkSupervisor 启动失败：%s: %s", type(exc).__name__, exc)
         logger.info("=" * 60)

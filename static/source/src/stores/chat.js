@@ -869,85 +869,12 @@ export const useChatStore = defineStore('chat', {
       session.pendingBubble = null
     },
 
-    stopTypewriter(session) {
-      if (session.typewriterTimer) {
-        clearInterval(session.typewriterTimer)
-        session.typewriterTimer = null
-      }
-    },
-
-    /** 非流式模型一次给整段文字时，前端按 6 字/24ms 补打字机；小 delta 直接追加 */
+    /** LangGraph v3 已经把正文按 token delta 推过来，直接追加即可 */
     appendToken(session, bubble, content) {
       const text = String(content || '')
       if (!text) return
-      if (text.length <= 80) {
-        bubble.content += text
-        session.revision += 1
-        return
-      }
-      bubble.typeQueue = (bubble.typeQueue || '') + text
-      if (bubble.typeTimer) return
-      bubble.typeTimer = setInterval(() => {
-        if (!session.messages.includes(bubble)) {
-          clearInterval(bubble.typeTimer)
-          bubble.typeTimer = null
-          bubble.typeQueue = ''
-          return
-        }
-        const queue = bubble.typeQueue || ''
-        if (!queue) {
-          clearInterval(bubble.typeTimer)
-          bubble.typeTimer = null
-          return
-        }
-        bubble.content += queue.slice(0, 6)
-        bubble.typeQueue = queue.slice(6)
-        session.revision += 1
-      }, 24)
-    },
-
-    /** 新发送前把上一轮未打完的队列补完，避免留下半截 */
-    flushTypeTimers(session) {
-      for (const message of session.messages) {
-        if (!message.typeTimer) continue
-        if (message.typeQueue) message.content += message.typeQueue
-        message.typeQueue = ''
-        clearInterval(message.typeTimer)
-        message.typeTimer = null
-      }
-    },
-
-    /** resume 是非流式接口，历史一次返回；这里只给最后一条汇总答复补打字机效果 */
-    animateFinalText(session, text) {
-      const full = String(text || '')
-      if (!full) return
-      let bubble = [...session.messages].reverse().find(
-        (m) => m.role === 'assistant' && m.content.trim() === full.trim()
-      )
-      if (!bubble) {
-        bubble = { id: uid(), role: 'assistant', content: '', streaming: true, agent: '', tools: [] }
-        session.messages.push(bubble)
-      }
-      if (bubble.error) return
-      this.stopTypewriter(session)
-      bubble.content = ''
-      bubble.streaming = true
-      bubble.status = ''
-      let index = 0
-      session.typewriterTimer = setInterval(() => {
-        if (!session.messages.includes(bubble)) {
-          this.stopTypewriter(session)
-          return
-        }
-        bubble.content += full.slice(index, index + 6)
-        index += 6
-        session.revision += 1
-        if (index >= full.length) {
-          this.stopTypewriter(session)
-          bubble.streaming = false
-          session.revision += 1
-        }
-      }, 30)
+      bubble.content += text
+      session.revision += 1
     },
 
     /** 同一段最终答复可能既以 node message 又以 node=final 回放；相邻同文只留后一条 */
@@ -1227,8 +1154,6 @@ export const useChatStore = defineStore('chat', {
       if (session.sending || session.interrupt || session.paused || this.isTrackedRunning(session.threadId)) {
         return false
       }
-      this.stopTypewriter(session)
-      this.flushTypeTimers(session)
 
       const threadIdBefore = session.threadId
       const baselineLastAssistant = lastAssistantOf(session)?.content || ''
@@ -1330,30 +1255,6 @@ export const useChatStore = defineStore('chat', {
               this.appendToken(session, bubble, data.content)
               this.touchActiveTurn(session.threadId)
             },
-            onThreadSwitch: (data) => {
-              const newThreadId = String(data?.thread_id || '')
-              if (!newThreadId) return
-              const oldThreadId = session.threadId
-              if (oldThreadId) this.endActiveTurn(oldThreadId, 'continue')
-              this.rekey(session, newThreadId)
-              const lastUser = [...session.messages].reverse().find((m) => m.role === 'user') || null
-              session.messages = lastUser
-                ? [{ ...lastUser }]
-                : []
-              session.messages.push({ id: uid(), role: 'assistant', content: '', streaming: true, agent: '', tools: [] })
-              session.pendingBubble = session.messages[session.messages.length - 1]
-              session.bubbleMap = {}
-              session.pendingUsage = {}
-              session.turnStartIndex = 0
-              session.turnStartedAt = Date.now()
-              session.usageTotal = null
-              session.revision += 1
-              this.startActiveTurn(session, { baselineLastAssistant: '', baselineCount: session.messages.length })
-              if (data.thread_title) {
-                const threadStore = useThreadStore()
-                threadStore.rename(newThreadId, data.thread_title).catch(() => {})
-              }
-            },
             onInterrupt: (data) => {
               this.setInterrupt(session, extractInterrupt(data?.interrupt))
               session.paused = true
@@ -1395,7 +1296,6 @@ export const useChatStore = defineStore('chat', {
     },
 
     applyDone(session, data) {
-      this.flushTypeTimers(session)
       session.sawDone = true
       // 保留流式消息（含 CVA 子图对话）；切走再切回也不要用父图 history 覆盖掉它
       session.historyLoaded = true
@@ -1444,10 +1344,6 @@ export const useChatStore = defineStore('chat', {
         }
       }
       session.pendingUsage = {}
-      if (data?.thread_title && session.threadId) {
-        const threadStore = useThreadStore()
-        threadStore.rename(session.threadId, data.thread_title).catch(() => {})
-      }
       // done 的 project_dir 可能仍然是 null（work_end 没带 app_type/date/project_name）；
       // 用线程 state/工具轨迹再解析一次，保证完成后“打开项目”可点。
       if (session.threadId && !session.projectDir) {
@@ -1481,8 +1377,6 @@ export const useChatStore = defineStore('chat', {
     async submitAnswer(key, answer) {
       const session = this.ensureSession(key)
       if (!session.threadId || session.sending) return
-      this.stopTypewriter(session)
-      this.flushTypeTimers(session)
       const threadId = session.threadId
       const baselineLastAssistant = lastAssistantOf(session)?.content || ''
       const baselineCount = session.messages.length

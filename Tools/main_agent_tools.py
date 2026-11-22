@@ -57,7 +57,7 @@ def info_inquiry(need_add_info: NeedAddInfo) -> str:
     out_dict["info_inquiry"] = inquiry_list
     answer = interrupt(out_dict)  # 用户将会返回 list({"question", "reply"})
     if not isinstance(answer, list):
-        return "用户返回了错误的信息，请再次调用该工具，或者直接调用`DevelopAgentOutState`工具进行询问"
+        return "用户返回了错误的信息，请再次调用该工具，或者直接用文字向用户追问"
 
     human_answer = []
     for an in answer:
@@ -80,7 +80,7 @@ async def list_projects(runtime: AgentToolRuntime, keyword: str = "", limit: int
     返回：JSON 字符串；每项含 project_id/title/description/app_type/date/project_name/
           status/verify_status/updated_at/exists/has_code。
           只有 exists=true 的项目才能直接复用；exists=false 时先告诉用户目录已不存在。
-    注意：把选中的 project_id 填进 DevelopAgentOutState.project_id，不要自己编 project_id，否则会找不到项目。
+    注意：返回的 project_id 就是 workspace_id；继续该项目时把它传给 submit_task(workspace_id=...)，不要自己编。
     """
     admin_id = admin_id_of(runtime.context.user_id)
     if not admin_id:
