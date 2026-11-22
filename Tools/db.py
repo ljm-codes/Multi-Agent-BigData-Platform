@@ -78,13 +78,14 @@ async_engine = create_async_engine(
 
 if connect_to_cluster:
     if hive_url := get_hive_url(hive_config):
-        engine = create_engine(
+        # Hive 单独一个 engine；不能顶掉 Postgres 的 SessionLocal（work.*/admin 等都在 PG）
+        hive_engine = create_engine(
             hive_url, poolclass=QueuePool,
             pool_size=10, max_overflow=20,
             pool_recycle=3600, pool_pre_ping=True,
             echo=False
         )
-        HiveSession = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+        HiveSession = sessionmaker(autocommit=False, autoflush=False, bind=hive_engine)
     else:
         HiveSession = None
 else:

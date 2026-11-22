@@ -19,9 +19,11 @@ from SPO.main_agent_state_model import DevelopAgentMainState, DevelopAgentOutput
     CodeVerifyAgentInputState, agent_label, content_text
 from Tasks.background_broker import background_registry
 from Tasks.project_registry import admin_id_of, check_project_dir, project_registry
+from Tasks.work_registry import architecture_enabled
 from Tools.log_settings import LogSetting
 from Tools.main_agent_tools import AGENT_NAME as MA
 from Tools.registry import get_tools
+from Tools.work_tools import work_tools
 from Tools.struct_analy import (
     extract_text_content, parse_route_message, parse_tool_call,
     repair_invalid_tool_calls, strip_tool_call,
@@ -34,6 +36,7 @@ from agent.data_develop_agent import big_data_develop_code_agent, preliminary_ve
 from load_config.config import config, get_model_params
 from middleware.compose import chain_model_call_wrappers, run_before_model, ComposedModelResult, run_after_model, \
     chain_tool_call_wrappers
+from middleware.task_event_tail import TaskEventTailMiddleware
 from middleware.tool_trace_middleware import ToolTraceMiddleware
 
 model_config = config.get("model")
@@ -47,9 +50,14 @@ _dispatch_model = init_chat_model(
     max_tokens=16384,  # 框架默认不传，服务端按 8192 截断工具参数
     **get_model_params(),
 )
-main_agent_tools = get_tools(MA)
+legacy_agent_tools = get_tools(MA)
+# work 工具始终给 ToolNode 认识；但只在 flag 打开时绑给模型
+main_agent_tools = [*legacy_agent_tools, *work_tools]
 
-dispatch_middleware = [ToolTraceMiddleware("dis_chat")]
+dispatch_middleware = [
+    ToolTraceMiddleware("dis_chat"),
+    TaskEventTailMiddleware(),
+]
 dispatch_model_chain = chain_model_call_wrappers(dispatch_middleware)
 
 # Agent 与 app_type 的硬约束：data_develop 只做 Java Flink，data_analysis 只做 Python Spark
@@ -135,12 +143,22 @@ def _background_status_text(thread_id: str) -> str:
 def develop_msg_handler(state: DevelopAgentInputState) -> DevelopAgentMainState:
     # TODO: 目前仅仅只是将输入的消息添加到消息列表中，
     #    未来将会加上对应的注入风险检测 与 运维Agent 传入的消息进行处理
+    system_event = str(state.get("system_event") or "").strip()
+    if system_event:
+        # 系统事件（gate 已答复/仅查看）只作为尾部 SystemMessage 跑一轮 router；
+        # 不产生人类消息、不重置项目 turn，也不允许派发新任务。
+        return {
+            "messages": [SystemMessage(content=system_event, id=str(uuid4()))],
+            "is_background": False,
+            "is_system_event": True,
+        }
     background = bool(state.get("is_background"))
     update = {
         # 显式给 id：项目登记表要用 HumanMessage.id 作为对话区间起点
         "messages": [HumanMessage(content=state["input_msg"], id=str(uuid4()))],
         # 普通消息显式写 False，避免上一轮后台回流留下的状态把这次误判成后台续跑
         "is_background": background,
+        "is_system_event": False,
         # 每轮先清空项目对话起点和摘要；调度确认要派任务/收尾时再填
         "project_turn_start_id": "",
         "project_summary": "",
@@ -232,7 +250,10 @@ async def _prepare_project(
         if row is None:
             return {}, "找不到该项目，或它不属于当前用户。"
         if not row.get("exists"):
-            await project_registry.mark_missing(project_id, admin_id)
+            await project_registry.mark_missing(
+                project_id, admin_id,
+                write_task_status=not architecture_enabled(),
+            )
             return {}, "该项目的目录已不存在（可能被删除或移动）；请先告诉用户，由用户决定是否重新创建。"
         update.update({
             "project_id": row["project_id"],
@@ -243,7 +264,9 @@ async def _prepare_project(
             "app_type": row["app_type"],
         })
         if start_id:
-            await project_registry.append_conversation(project_id, thread_id, start_id)
+            await project_registry.append_conversation(
+                project_id, thread_id, start_id, admin_id=admin_id,
+                create_task_if_missing=not architecture_enabled())
         return update, ""
 
     # 新任务：只有真正派给开发/分析时才登记；纯聊天不建项目。
@@ -282,7 +305,9 @@ async def _prepare_project(
                 project_date=str(existing_date), project_name=str(existing_name),
             )
         if start_id:
-            await project_registry.append_conversation(row["project_id"], thread_id, start_id)
+            await project_registry.append_conversation(
+                row["project_id"], thread_id, start_id, admin_id=admin_id,
+                create_task_if_missing=not architecture_enabled())
         update.update({
             "project_id": row["project_id"],
             "project_title": row["title"],
@@ -295,7 +320,9 @@ async def _prepare_project(
 
     # 继续当前项目：只补对话起点
     if state.get("project_id") and start_id and has_sends:
-        await project_registry.append_conversation(str(state["project_id"]), thread_id, start_id)
+        await project_registry.append_conversation(
+            str(state["project_id"]), thread_id, start_id, admin_id=admin_id,
+            create_task_if_missing=not architecture_enabled())
     return update, ""
 
 
@@ -385,15 +412,40 @@ async def dispatch_chat(state: DevelopAgentMainState, runtime: Runtime) -> List[
             name=score,
         ))
 
+    # system_message 只能放静态内容：任何按 thread/时刻变化的状态都放到 messages 尾部，
+    # 否则会把 [新任务通道] 和全部历史挤出缓存前缀。
+    work_enabled = architecture_enabled()
+    system_content = _dispatch_system_prompt
+    if work_enabled:
+        system_content += (
+            "\n\n[新任务通道]\n"
+            "新任务/新建项目用 submit_task；查看任务用 list_tasks/get_task；问结果用 ask_task；"
+            "不要再填 send_info_list/project_id 走旧的开发派发；"
+            "只验证用 submit_task(action='verify', workspace_id=...)，只提交用 action='submit'；"
+            "开发+验证用 action='run'。submit_task 返回 ack 后，用 out_to_user 告诉用户 task_id "
+            "和 queued/running，不要重复提交同一条消息。"
+            "\n[任务 gate 规则]\n"
+            "gate 永远不能由你代替用户回答。用户问确认内容时：先 get_task(task_id) 找到 open gate，"
+            "把 question、payload 要点、options 转述给用户，前端会显示回答面板；此时不要调 answer_gate。"
+            "收到【系统事件】gate_id=...; task_id=...; <question> -> <human_answer> 时："
+            "调 answer_gate(gate_id) 确认是否已经恢复；成功用固定话术回复；恢复失败就如实告诉用户"
+            "当前状态并请他去任务面板手动恢复；不要调 submit_task、不要新建任务。"
+            "仅查看会以 question -> 仅查看 触发。"
+        )
+    tools = main_agent_tools if work_enabled else legacy_agent_tools
+
+    tail_messages: list[BaseMessage] = [
+        *_llm_messages(state["messages"]), *alloc_error_msg_list
+    ]
     background_status = _background_status_text(runtime.context.thread_id)
-    system_content = (f"{_dispatch_system_prompt}\n\n{background_status}"
-                      if background_status else _dispatch_system_prompt)
+    if background_status:
+        tail_messages.append(SystemMessage(content=background_status))
 
     dis_request = ModelRequest(
         model=_dispatch_model,
-        messages=[*_llm_messages(state["messages"]), *alloc_error_msg_list],
+        messages=tail_messages,
         system_message=SystemMessage(content=system_content),
-        tools=main_agent_tools,
+        tools=tools,
         state=state,  # type: ignore[arg-type]
         runtime=runtime,
     )
@@ -491,12 +543,22 @@ async def dispatch_chat(state: DevelopAgentMainState, runtime: Runtime) -> List[
 
         # 成功拿到结构化输出：先解析项目上下文，再挂到消息上
         send_dict = dis_parsed.model_dump()
+        if work_enabled and dis_parsed.send_info_list:
+            # 新通道下旧 Send 派发会双跑；直接清掉，让模型改用 submit_task
+            dis_parsed.send_info_list = []
+            if not str(dis_parsed.out_to_user or "").strip():
+                dis_parsed.out_to_user = "新任务通道已开启：请用 submit_task 提交任务。"
+            send_dict = dis_parsed.model_dump()
         if not project_prepared:
             # 模型链重试时只解析一次，避免重复建项目
             project_prepared = True
-            project_update, project_error = await _prepare_project(dis_parsed, state, runtime)
-            if project_error:
-                send_dict["__project_error__"] = project_error
+            if work_enabled:
+                # 新通道：task/turn 由 submit_task 工具写；不再走旧 project 登记
+                pass
+            else:
+                project_update, project_error = await _prepare_project(dis_parsed, state, runtime)
+                if project_error:
+                    send_dict["__project_error__"] = project_error
         out_ai_msg = AIMessage(
             content="",
             additional_kwargs={"send": send_dict},
@@ -589,6 +651,22 @@ def distribute_task_to_agent(state: DevelopAgentMainState, runtime: Runtime) -> 
     # 暂时没有任何工具
     if last_ai_msg and last_ai_msg.tool_calls:
         return "tool"
+
+    if state.get("is_system_event"):
+        # 系统事件只用于让 router 确认 gate 状态并回话，绝不派发新任务。
+        return Send(
+            "work_end",
+            WorkEndState(
+                type="info",
+                from_="dis_chat",
+                desc=str(send_info.get("out_to_user") or "").strip()
+                     or "已收到任务确认的系统事件。",
+                thread_id=runtime.context.thread_id,
+                usage_metadata=usage_metadata,
+                response_metadata=response_metadata,
+                id=dis_res_id,
+            ),
+        )
 
     def back_to_dispatcher(desc: str) -> Send:
         """项目类错误让调度自己向用户解释；不要绕过调度直接 work_end。"""

@@ -16,7 +16,7 @@ CREATE TABLE cluster_env.config_snapshot (
     scope_key           text NOT NULL,
     public_config_id    bigint REFERENCES cluster_env.public_config(id) ON DELETE RESTRICT,
     profile_id          bigint REFERENCES cluster_env.profile(id) ON DELETE RESTRICT,
-    project_id          varchar(36) REFERENCES public.admin_project(project_id) ON DELETE SET NULL,
+    project_id          varchar(36) REFERENCES work.workspace(workspace_id) ON DELETE SET NULL,
     version             integer NOT NULL CHECK (version >= 1),
     bundle_hash         char(64) NOT NULL,
     manifest            jsonb NOT NULL DEFAULT '{}'::jsonb,

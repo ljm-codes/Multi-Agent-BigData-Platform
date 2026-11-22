@@ -1,6 +1,6 @@
 <script setup>
 import { computed, onMounted, ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { useUserStore } from '@/stores/user'
 import {
   deleteProject,
@@ -11,7 +11,9 @@ import {
 } from '@/api/project'
 
 const router = useRouter()
+const route = useRoute()
 const user = useUserStore()
+const embedded = computed(() => Boolean(route.meta.embedded))
 
 const limit = 20
 const rows = ref([])
@@ -161,7 +163,7 @@ onMounted(load)
 
 <template>
   <div class="project">
-    <header class="head">
+    <header v-if="!embedded" class="head">
       <button class="ghost" @click="router.push('/')">← 返回</button>
       <h1>项目</h1>
       <span class="muted">{{ user.username }}</span>

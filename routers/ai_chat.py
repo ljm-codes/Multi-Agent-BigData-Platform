@@ -19,10 +19,12 @@ from sqlalchemy import select, and_, false, true, delete, update, func
 from sqlalchemy.dialects.postgresql import insert
 
 from SPO.main_agent_state_model import MainStateContext, content_text
-from SPO.postgresql_model import AdminProject, AdminThread
+from SPO.postgresql_model import AdminThread
+from SPO.work_model import WorkTask, WorkTurn, WorkWorkspace
 from SPO.route_results import RouteResponse, ResultCode
 from Tasks.background_broker import background_broker, background_registry
 from Tasks.project_registry import admin_id_of, project_registry
+from Tasks.work_registry import architecture_enabled, project_status_of
 from Tasks.verification_registry import verification_registry
 from Tools.log_settings import LogSetting
 from Tools.tool_trace_store import tool_trace_store
@@ -47,6 +49,12 @@ class ChatRequest(BaseModel):
     user_id: str = Field(default="default", description="用户 id")
     message: str = Field(min_length=1, description="用户原话")
     thread_id: str | None = Field(default=None, description="会话 id；不传则新建")
+
+
+class SystemEventRequest(BaseModel):
+    user_id: str = Field(default="default", description="用户 id")
+    thread_id: str = Field(description="会话 id")
+    event: str = Field(min_length=1, description="系统事件固定话术")
 
 
 class ThreadRequest(BaseModel):
@@ -184,6 +192,8 @@ async def _finalize_project_turn(graph: Any, thread_id: str, user_id: str, inter
                 verify_status, status = "failed", "failed"
             elif v_status in ("failed", "error"):
                 verify_status, status = "error", "failed"
+        # flag 打开后 task.status 归 supervisor；这里只收 workspace 摘要与 turn 终点
+        flag = architecture_enabled()
         await project_registry.finalize_turn(
             project_id=project_id,
             admin_id=admin_id,
@@ -193,6 +203,8 @@ async def _finalize_project_turn(graph: Any, thread_id: str, user_id: str, inter
             summary=summary,
             status=status,
             verify_status=verify_status,
+            write_task_status=not flag,
+            create_task_if_missing=not flag,
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning("项目收尾落库失败：%s: %s", type(exc).__name__, exc)
@@ -770,6 +782,30 @@ async def chat(req: ChatRequest, request: Request) -> RouteResponse:
     return _response(result, thread_id, usage=usage["turn"], usage_total=usage["total"])
 
 
+@route.post("/system-event", response_model=RouteResponse)
+async def system_event(req: SystemEventRequest, request: Request) -> RouteResponse:
+    """gate 答复/仅查看后触发一轮 router；不创建用户 turn、不新建会话。"""
+    graph = getattr(request.app.state, "main_graph", None)
+    if graph is None:
+        raise HTTPException(status_code=503, detail="主图尚未初始化")
+
+    admin_id = int(request.state.info.get("id"))
+    req.user_id = str(admin_id)
+    owner = await _thread_owner(req.thread_id)
+    if owner is None:
+        return RouteResponse.error(msg="会话不存在", code=ResultCode.NOT_FOUND)
+    if owner != admin_id:
+        return RouteResponse.error(msg="只能操作自己的会话", code=ResultCode.UNAUTHORIZED)
+
+    result = await _run_user_turn(
+        graph, req.thread_id, req.user_id,
+        {"input_msg": "", "system_event": req.event},
+    )
+    usage = await _usage_payload(graph, req.thread_id)
+    return _response(result, req.thread_id,
+                     usage=usage["turn"], usage_total=usage["total"])
+
+
 @route.post("/resume", response_model=RouteResponse)
 async def resume(req: ResumeRequest, request: Request) -> RouteResponse:
     graph = getattr(request.app.state, "main_graph", None)
@@ -975,6 +1011,7 @@ async def project_path(
                     break
                 project_dir = _find_project_dir(project_name, values)
         project = None
+        project_task = None
         try:
             async with AsyncSessionLocal() as session:
                 app_type = values.get("app_type") or metadata.get("app_type")
@@ -982,19 +1019,50 @@ async def project_path(
                 p_name = values.get("project_name") or project_name
                 if app_type and date and p_name:
                     project = await session.scalar(
-                        select(AdminProject).where(
-                            AdminProject.admin_id == admin_id,
-                            AdminProject.app_type == str(app_type),
-                            AdminProject.project_date == str(date),
-                            AdminProject.project_name == str(p_name),
+                        select(WorkWorkspace).where(
+                            and_(
+                                WorkWorkspace.admin_id == admin_id,
+                                WorkWorkspace.app_type == str(app_type),
+                                WorkWorkspace.project_date == str(date),
+                                WorkWorkspace.project_name == str(p_name),
+                            )
                         ).limit(1)
                     )
                 if project is None:
-                    project = await session.scalar(
-                        select(AdminProject).where(
-                            AdminProject.admin_id == admin_id,
-                            AdminProject.thread_id == thread_id,
-                        ).order_by(AdminProject.updated_at.desc()).limit(1)
+                    project_task = await session.scalar(
+                        select(WorkTask).where(
+                            and_(
+                                WorkTask.admin_id == admin_id,
+                                WorkTask.origin_thread_id == thread_id,
+                            )
+                        ).order_by(WorkTask.updated_at.desc(), WorkTask.id.desc()).limit(1)
+                    )
+                    if project_task is None:
+                        project_task = await session.scalar(
+                            select(WorkTask)
+                            .join(WorkTurn, WorkTurn.task_id == WorkTask.task_id)
+                            .where(
+                                and_(
+                                    WorkTask.admin_id == admin_id,
+                                    WorkTurn.thread_id == thread_id,
+                                )
+                            )
+                            .order_by(WorkTurn.created_at.desc())
+                            .limit(1)
+                        )
+                    if project_task is not None:
+                        project = await session.scalar(
+                            select(WorkWorkspace).where(
+                                WorkWorkspace.admin_id == admin_id,
+                                WorkWorkspace.workspace_id == project_task.workspace_id,
+                            )
+                        )
+                if project is not None and project_task is None:
+                    project_task = await session.scalar(
+                        select(WorkTask).where(
+                            WorkTask.admin_id == admin_id,
+                            WorkTask.workspace_id == project.workspace_id,
+                        ).order_by(WorkTask.updated_at.desc(), WorkTask.id.desc()).limit(1)
                     )
         except Exception as exc:  # noqa: BLE001
             logger.warning("解析项目登记信息失败：%s: %s", type(exc).__name__, exc)
@@ -1006,10 +1074,11 @@ async def project_path(
             )
         return RouteResponse.ok(data={
             "thread_id": thread_id,
-            "project_id": project.project_id if project is not None else None,
+            "project_id": project.workspace_id if project is not None else None,
             "project_name": (project.project_name if project is not None and project.project_name
                              else (project_name or None)),
-            "project_status": project.status if project is not None else None,
+            "project_status": (project_status_of(project.status, project_task.status)
+                               if project is not None else None),
             "project_verify_status": project.verify_status if project is not None else None,
             "project_dir": project_dir,
             "project_dir_rel": project_rel,

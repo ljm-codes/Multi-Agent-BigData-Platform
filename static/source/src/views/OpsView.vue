@@ -1,6 +1,6 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { useUserStore } from '@/stores/user'
 import JsonView from '@/components/JsonView.vue'
 import MarkdownText from '@/components/MarkdownText.vue'
@@ -18,7 +18,9 @@ import {
 } from '@/api/ops'
 
 const router = useRouter()
+const route = useRoute()
 const user = useUserStore()
+const embedded = computed(() => Boolean(route.meta.embedded))
 
 const canView = computed(() => Number(user.permission ?? 0) >= 1)
 const tab = ref('errors')
@@ -568,7 +570,7 @@ onBeforeUnmount(() => {
 <template>
   <div class="ops">
     <header class="ops-head">
-      <div class="head-left">
+      <div v-if="!embedded" class="head-left">
         <button class="ghost" @click="router.push('/')">← 返回对话</button>
         <h1>运维看板</h1>
         <span class="muted">{{ user.username }}</span>

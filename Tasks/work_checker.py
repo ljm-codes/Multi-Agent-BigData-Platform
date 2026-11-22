@@ -1,0 +1,365 @@
+"""checker → workspace 解析、提案/分配、检查项回写。"""
+from __future__ import annotations
+
+import asyncio
+import uuid
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+import requests
+from sqlalchemy import and_, select, update
+
+from SPO.postgresql_model import AppFileIndex, CheckLog
+from SPO.work_model import WorkGate, WorkTask, WorkWorkspace
+from Tasks.work_notice import add_notice
+from Tools.db import AsyncSessionLocal
+from Tools.log_settings import LogSetting
+from load_config.config import config
+
+logger = LogSetting.create(__name__)
+
+_CHECK_DONE = "DONE"
+_CHECK_ESCALATED = "ESCALATED"
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _cfg(name: str, default: Any) -> Any:
+    return (config.get("task_architecture") or {}).get(name, default)
+
+
+def _yarn_app_name(app_id: str) -> str:
+    manager = str(((config.get("hadoop") or {}).get("yarn") or {}).get("manager") or "")
+    if not manager:
+        return ""
+    base = manager.rstrip("/")
+    if "://" not in base:
+        base = f"http://{base}"
+    try:
+        resp = requests.get(f"{base}/ws/v1/cluster/apps/{app_id}", timeout=10)
+        resp.raise_for_status()
+        return str((((resp.json() or {}).get("app") or {}).get("name")) or "")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("查询 app_name 失败 %s: %s: %s",
+                       app_id, type(exc).__name__, exc)
+        return ""
+
+
+async def resolve_workspace(check: CheckLog) -> tuple[WorkWorkspace | None, str]:
+    """app_id → YARN app_name → code.app_file_idx → workspace。"""
+    app_name = await asyncio.to_thread(_yarn_app_name, check.app_id)
+    if not app_name:
+        return None, ""
+    try:
+        async with AsyncSessionLocal() as session:
+            idx = await session.scalar(
+                select(AppFileIndex).where(and_(
+                    AppFileIndex.app_type == str(check.app_type or "").upper(),
+                    AppFileIndex.app_name == app_name,
+                )).order_by(AppFileIndex.update_time.desc()).limit(1)
+            )
+            if idx is None or not idx.project_id:
+                return None, app_name
+            workspace = await session.scalar(select(WorkWorkspace).where(
+                WorkWorkspace.workspace_id == idx.project_id))
+            if workspace is None or workspace.status != "active":
+                return None, app_name
+            return workspace, app_name
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("解析 checker workspace 失败：%s: %s",
+                       type(exc).__name__, exc)
+        return None, app_name
+
+
+def _creation_policy(workspace: WorkWorkspace) -> str:
+    override = str((workspace.settings or {}).get("creation_policy") or "")
+    policy = override or str(_cfg("creation_policy", "ask_first"))
+    return policy if policy in ("auto", "ask_first") else "ask_first"
+
+
+def _task_fields(check: CheckLog, app_name: str) -> tuple[str, str, str]:
+    title = f"{check.check_type}: {app_name or check.app_id}"[:128]
+    goal = (check.check_describe or check.error_type or
+            f"处理应用 {check.app_id} 的 {check.check_type} 异常")
+    acceptance = f"修复后 {check.check_type} 不再报错"
+    return title, str(goal)[:1000], acceptance
+
+
+async def _create_task_for_check(
+        check_id: int, workspace_id: str, *, active: bool, app_name: str,
+) -> dict[str, Any] | None:
+    """同一事务里建 task + 回填 checker_log；ask_first 同时开 proposal gate。"""
+    now = _now()
+    try:
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                check = await session.scalar(
+                    select(CheckLog).where(
+                        and_(
+                            CheckLog.id == check_id,
+                            CheckLog.status == "PENDING",
+                            CheckLog.is_solved.is_(False),
+                            CheckLog.workspace_id.is_(None),
+                        )
+                    ).with_for_update(skip_locked=True)
+                )
+                if check is None:
+                    return None
+                workspace = await session.scalar(select(WorkWorkspace).where(
+                    WorkWorkspace.workspace_id == workspace_id))
+                if workspace is None or workspace.status != "active":
+                    return None
+                title, goal, acceptance = _task_fields(check, app_name)
+                status = "active" if active else "proposed"
+                task = WorkTask(
+                    task_id=str(uuid.uuid4()),
+                    workspace_id=workspace.workspace_id,
+                    admin_id=int(workspace.admin_id),
+                    title=title,
+                    goal=goal,
+                    constraints="",
+                    acceptance=acceptance,
+                    status=status,
+                    status_reason="",
+                    headline="",
+                    attempt=0,
+                    max_attempts=int(_cfg("max_attempts", 3)),
+                    priority=0,
+                    pin_next=False,
+                    source="checker",
+                    source_ref={
+                        "checker_log_id": check.id,
+                        "app_id": check.app_id,
+                        "app_name": app_name,
+                        "check_type": check.check_type,
+                        "error_type": check.error_type,
+                    },
+                    origin_thread_id=None,
+                    enqueued_at=now,
+                    created_at=now,
+                    updated_at=now,
+                )
+                session.add(task)
+                await session.flush()
+                check.workspace_id = workspace.workspace_id
+                check.assigned_at = now
+                check.assigned_by = None
+                if not active:
+                    gate_id = str(uuid.uuid4())
+                    session.add(WorkGate(
+                        gate_id=gate_id,
+                        task_id=task.task_id,
+                        run_id=None,
+                        kind="proposal",
+                        question=(f"应用 {app_name or check.app_id} 属于项目 "
+                                  f"{workspace.title or workspace.workspace_id}，"
+                                  f"是否开始处理 {check.check_type}？"),
+                        payload={
+                            "checker_log_id": check.id,
+                            "app_id": check.app_id,
+                            "check_type": check.check_type,
+                            "error_type": check.error_type,
+                            "check_describe": check.check_describe,
+                        },
+                        options=["开始", "拒绝"],
+                        status="open",
+                        priority=0,
+                        remind_policy={"intervals_s": _cfg(
+                            "reminder_intervals_s", [600, 3600, 14400, 86400])},
+                        remind_count=0,
+                        next_remind_at=now + timedelta(minutes=10),
+                        created_at=now,
+                    ))
+                    add_notice(
+                        session, task_id=task.task_id,
+                        admin_id=int(workspace.admin_id), kind="gate",
+                        headline=f"checker 提案：{check.check_type}，待确认",
+                    )
+                else:
+                    add_notice(
+                        session, task_id=task.task_id,
+                        admin_id=int(workspace.admin_id), kind="info",
+                        headline=f"checker 任务已入队：{check.check_type}",
+                    )
+                await session.flush()
+                return {"task_id": task.task_id,
+                        "workspace_id": workspace.workspace_id,
+                        "admin_id": int(workspace.admin_id),
+                        "status": status}
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("建 checker task 失败 check=%s: %s: %s",
+                       check_id, type(exc).__name__, exc)
+        return None
+
+
+async def scan_checker_proposals(
+        limit: int = 20, *, check_ids: list[int] | None = None,
+) -> list[dict[str, Any]]:
+    """扫未归属 PENDING；能解析 workspace 就按 creation_policy 建卡。"""
+    try:
+        async with AsyncSessionLocal() as session:
+            stmt = select(CheckLog).where(
+                and_(
+                    CheckLog.status == "PENDING",
+                    CheckLog.is_solved.is_(False),
+                    CheckLog.workspace_id.is_(None),
+                )
+            )
+            if check_ids:
+                stmt = stmt.where(CheckLog.id.in_(check_ids))
+            rows = (await session.scalars(
+                stmt.order_by(CheckLog.check_time.asc(), CheckLog.id.asc())
+                .limit(limit)
+            )).all()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("读取 checker pending 失败：%s: %s",
+                       type(exc).__name__, exc)
+        return []
+    created: list[dict[str, Any]] = []
+    for check in rows:
+        workspace, app_name = await resolve_workspace(check)
+        if workspace is None:
+            continue
+        policy = _creation_policy(workspace)
+        result = await _create_task_for_check(
+            check.id, workspace.workspace_id,
+            active=policy == "auto", app_name=app_name)
+        if result is not None:
+            created.append(result)
+    return created
+
+
+async def assign_check(
+        check_id: int, operator_admin_id: int, *,
+        workspace_id: str = "", workspace_title: str = "",
+        workspace_description: str = "",
+) -> dict[str, Any]:
+    """人在视图中确认归属：已有 workspace 或新建占位；分配动作即确认，直接 active。"""
+    now = _now()
+    try:
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                check = await session.scalar(
+                    select(CheckLog).where(
+                        and_(
+                            CheckLog.id == check_id,
+                            CheckLog.status == "PENDING",
+                            CheckLog.is_solved.is_(False),
+                            CheckLog.workspace_id.is_(None),
+                        )
+                    ).with_for_update(skip_locked=True)
+                )
+                if check is None:
+                    return {"ok": False, "reason": "check_not_pending"}
+                if workspace_id:
+                    workspace = await session.scalar(select(WorkWorkspace).where(
+                        WorkWorkspace.workspace_id == workspace_id))
+                    if workspace is None:
+                        return {"ok": False, "reason": "workspace_not_found"}
+                else:
+                    app_type = str(check.app_type or "flink").lower()
+                    workspace = WorkWorkspace(
+                        workspace_id=str(uuid.uuid4()),
+                        admin_id=int(operator_admin_id),
+                        app_type=app_type if app_type in ("spark", "flink") else "flink",
+                        title=str(workspace_title or f"checker {check.app_id}")[:128],
+                        description=str(workspace_description or "")[:1000],
+                        status="active",
+                        verify_status="unknown",
+                        summary="",
+                        settings={},
+                        created_at=now,
+                        updated_at=now,
+                    )
+                    session.add(workspace)
+                    await session.flush()
+                title, goal, acceptance = _task_fields(check, "")
+                task = WorkTask(
+                    task_id=str(uuid.uuid4()),
+                    workspace_id=workspace.workspace_id,
+                    admin_id=int(workspace.admin_id),
+                    title=title, goal=goal, constraints="", acceptance=acceptance,
+                    status="active", status_reason="", headline="",
+                    attempt=0, max_attempts=int(_cfg("max_attempts", 3)),
+                    priority=0, pin_next=False, source="checker",
+                    source_ref={
+                        "checker_log_id": check.id,
+                        "app_id": check.app_id,
+                        "check_type": check.check_type,
+                        "error_type": check.error_type,
+                    },
+                    origin_thread_id=None,
+                    enqueued_at=now, created_at=now, updated_at=now,
+                )
+                session.add(task)
+                await session.flush()
+                check.workspace_id = workspace.workspace_id
+                check.assigned_at = now
+                check.assigned_by = int(operator_admin_id)
+                add_notice(
+                    session, task_id=task.task_id,
+                    admin_id=int(workspace.admin_id), kind="info",
+                    headline=f"checker 任务已分配：{check.check_type}",
+                )
+                await session.flush()
+                result = {"ok": True, "task_id": task.task_id,
+                          "workspace_id": workspace.workspace_id,
+                          "admin_id": int(workspace.admin_id)}
+        from Tasks.work_supervisor import work_supervisor
+        work_supervisor.wake()
+        return result
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("分配 checker 失败：%s: %s", type(exc).__name__, exc)
+        return {"ok": False, "reason": "assign_failed"}
+
+
+async def write_back_task(session, task: WorkTask) -> None:
+    """任务终态回写 checker_log：成功 DONE，失败/取消 ESCALATED。"""
+    if task.source != "checker":
+        return
+    ref = task.source_ref or {}
+    check_id = ref.get("checker_log_id")
+    if not check_id:
+        return
+    done = task.status == "completed"
+    await session.execute(
+        update(CheckLog).where(CheckLog.id == int(check_id)).values(
+            status=_CHECK_DONE if done else _CHECK_ESCALATED,
+            is_solved=done,
+            update_time=_now(),
+        )
+    )
+
+
+async def pending_checker_groups(limit: int = 50) -> list[dict[str, Any]]:
+    """未归属 checker 提醒的分组投影。"""
+    try:
+        async with AsyncSessionLocal() as session:
+            rows = (await session.scalars(
+                select(CheckLog).where(
+                    and_(
+                        CheckLog.status == "PENDING",
+                        CheckLog.is_solved.is_(False),
+                        CheckLog.workspace_id.is_(None),
+                    )
+                ).order_by(CheckLog.check_time.asc()).limit(limit)
+            )).all()
+    except Exception:  # noqa: BLE001
+        return []
+    grouped: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in rows:
+        key = (row.app_id, row.check_type)
+        item = grouped.setdefault(key, {
+            "app_id": row.app_id,
+            "app_type": row.app_type,
+            "check_type": row.check_type,
+            "error_type": row.error_type,
+            "check_describe": row.check_describe,
+            "ids": [],
+            "repeat_count": 0,
+        })
+        item["ids"].append(row.id)
+        item["repeat_count"] = max(item["repeat_count"], int(row.repeat_count or 1))
+    return list(grouped.values())

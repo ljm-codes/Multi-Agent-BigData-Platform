@@ -12,9 +12,12 @@ import ThreadItem from '@/components/ThreadItem.vue'
 import UsageChip from '@/components/UsageChip.vue'
 import VerificationCard from '@/components/VerificationCard.vue'
 import InquiryPanel from '@/components/InquiryPanel.vue'
+import TaskGatePanel from '@/components/TaskGatePanel.vue'
 import ProjectResourcesPanel from '@/components/ProjectResourcesPanel.vue'
 import ToolTracePanel from '@/components/ToolTracePanel.vue'
 import {createTicket, openBackgroundSocket} from '@/api/background'
+import {sendSystemEvent} from '@/api/chat'
+import {answerGate} from '@/api/task'
 
 const router = useRouter()
 const user = useUserStore()
@@ -32,6 +35,9 @@ const messages = computed(() => session.value?.messages || [])
 const sending = computed(() => Boolean(session.value?.sending))
 const sendingSeconds = computed(() => session.value?.seconds || 0)
 const interrupt = computed(() => session.value?.interrupt || null)
+const taskGate = computed(() => session.value?.taskGate || null)
+const gateBusy = ref(false)
+const gateError = ref('')
 const paused = computed(() => Boolean(session.value?.paused))
 const projectDir = computed(() => session.value?.projectDir || '')
 const projectId = ref('')
@@ -485,6 +491,76 @@ async function submitInquiry() {
   }
 }
 
+function gateHumanAnswer(answer) {
+  if (typeof answer === 'string') return answer
+  if (Array.isArray(answer)) {
+    return answer.map((item) => `${item?.question || '问题'}：${item?.reply || ''}`).join('；')
+  }
+  if (answer && typeof answer === 'object') {
+    if (answer.force_terminate) return `强制终止${answer.msg ? `：${answer.msg}` : ''}`
+    if (answer.pass === true) return '允许'
+    if (answer.pass === false) return `拒绝${answer.msg ? `：${answer.msg}` : ''}`
+    return JSON.stringify(answer)
+  }
+  return String(answer ?? '')
+}
+
+function gateEventText(gate, humanAnswer) {
+  return `【系统事件】gate_id=${gate.gate_id}; task_id=${gate.task_id || ''}; `
+    + `${gate.question || '需要人工确认'} -> ${humanAnswer}`
+}
+
+async function notifyGateRouter(gate, humanAnswer, localText) {
+  const threadId = currentThreadId.value
+  if (!threadId) return
+  chat.suppressTaskGate(threadId, 15000)
+  chat.appendSystemMessage(threadId, localText || `已答复：${humanAnswer}，正在通知调度确认…`)
+  try {
+    const result = await sendSystemEvent({
+      threadId,
+      event: gateEventText(gate, humanAnswer),
+    })
+    if (result?.output_msg) chat.appendSystemMessage(threadId, result.output_msg)
+  } catch (e) {
+    uiError.value = e?.message || '调度确认失败'
+  } finally {
+    chat.clearTaskGateSuppression(threadId)
+  }
+}
+
+async function submitTaskGate(answer) {
+  const gate = taskGate.value
+  const threadId = currentThreadId.value
+  if (!gate || !threadId || gateBusy.value) return
+  gateBusy.value = true
+  gateError.value = ''
+  chat.suppressTaskGate(threadId, 15000)
+  chat.dismissTaskGate(threadId, gate.gate_id)
+  try {
+    await answerGate(gate.gate_id, answer)
+    chat.setTaskGate(threadId, null)
+    const human = gateHumanAnswer(answer)
+    await notifyGateRouter(gate, human, `已提交确认：${human}，正在通知调度确认…`)
+  } catch (e) {
+    gateError.value = e?.message || '答复失败'
+    if (String(e?.message || '').includes('gate_not_open')) {
+      chat.setTaskGate(threadId, null)
+      uiError.value = '该确认已处理或已取消'
+    }
+  } finally {
+    gateBusy.value = false
+  }
+}
+
+async function viewTaskGate() {
+  const gate = taskGate.value
+  const threadId = currentThreadId.value
+  if (!gate || !threadId) return
+  chat.dismissTaskGate(threadId, gate.gate_id)
+  chat.setTaskGate(threadId, null)
+  await notifyGateRouter(gate, '仅查看', '已选择仅查看，确认项仍在等待答复。')
+}
+
 function stopTracking() {
   if (currentThreadId.value) chat.stopTracking(currentThreadId.value)
 }
@@ -768,22 +844,8 @@ function logout() {
       </div>
 
       <div v-else class="sidebar-foot">
-        <button class="ghost" :title="collapsed ? '集群环境' : ''" @click="router.push('/cluster')">
-          {{ collapsed ? '🌐' : '集群环境' }}
-        </button>
-        <button class="ghost" :title="collapsed ? '项目' : ''" @click="router.push('/project')">
-          {{ collapsed ? '📁' : '项目' }}
-        </button>
-        <button
-            v-if="Number(user.permission ?? 0) >= 1"
-            class="ghost"
-            :title="collapsed ? '运维看板' : ''"
-            @click="router.push('/ops')"
-        >
-          {{ collapsed ? '🛠' : '运维看板' }}
-        </button>
-        <button class="ghost" :title="collapsed ? '用户管理' : ''" @click="router.push('/admin')">
-          {{ collapsed ? '⚙' : '用户管理' }}
+        <button class="ghost" :title="collapsed ? '管理' : ''" @click="router.push('/manage')">
+          {{ collapsed ? '☰' : '管理' }}
         </button>
         <button class="ghost" :title="collapsed ? '退出登录' : ''" @click="logout">
           {{ collapsed ? '⏻' : '退出登录' }}
@@ -902,7 +964,7 @@ function logout() {
               :messages="messages"
               :tool-traces="toolTraces"
               :read-only="readOnly"
-              :interrupt="readOnly ? null : (inquiry ? null : interrupt)"
+              :interrupt="readOnly ? null : (taskGate ? null : (inquiry ? null : interrupt))"
               :elapsed="sendingSeconds"
               :turn-started-at="session?.turnStartedAt || 0"
               @open-ide="openIdeLink"
@@ -914,11 +976,21 @@ function logout() {
           </div>
 
           <p v-if="error" class="error bar">{{ error }}</p>
-          <p v-if="paused && !interrupt" class="error bar">
+          <p v-if="paused && !interrupt && !taskGate" class="error bar">
             该会话停在人工确认，但当前无法恢复确认面板；请新建对话或回到原窗口完成确认。</p>
 
+          <TaskGatePanel
+              v-if="taskGate && !readOnly"
+              :gate="taskGate"
+              variant="chat"
+              :busy="gateBusy"
+              :error="gateError"
+              @answer="submitTaskGate"
+              @view-only="viewTaskGate"
+          />
+
           <InquiryPanel
-              v-if="inquiry && !readOnly"
+              v-if="inquiry && !readOnly && !taskGate"
               ref="inquiryPanelRef"
               :interrupt="inquiry"
               :active="inquiryDraft?.active ?? 0"
@@ -933,7 +1005,7 @@ function logout() {
             <UsageChip :usage="usageTotal" variant="total" label="Token 用量" />
           </div>
 
-          <footer v-if="!readOnly" class="composer">
+          <footer v-if="!readOnly && !taskGate" class="composer">
             <textarea
                 ref="inputRef"
                 v-model="composerText"

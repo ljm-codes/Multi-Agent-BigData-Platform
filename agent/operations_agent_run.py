@@ -6,7 +6,7 @@
 然后，会从postgresql中获取该应用的全部错误信息（按check_time升序），对Agent进行串行invoke
 当Agent处理完成一个应用的ID后，“占用信息” 会自动释放
 
-⚠️ 图必须在主事件循环上跑：
+⚠\uFE0F 图必须在主事件循环上跑：
     ops-Agent 的 checkpointer 是 AsyncPostgresSaver，连接绑定创建它的事件循环。
     旧实现用线程池 + asyncio.run（每个 worker 一个新 loop），会撞
     "attached to a different loop"。所以这里用 asyncio.create_task 调度，
@@ -32,6 +32,7 @@ from SPO.operations_agent_state_model import OperationsAndReconcileInputState, O
 from SPO.postgresql_model import AgentRun, app_lease, CheckLog, AppFileIndex
 from Tools import code_commit, node_ssh
 from Tools.log_settings import LogSetting
+from Tasks.work_registry import architecture_enabled
 from Tools.alarm_sender import send_warning_msg
 from Tools.db import SessionLocal
 from Tools.share_check_tool import redis_con
@@ -582,6 +583,10 @@ async def operations_main():
     tasks: set[asyncio.Task] = set()
     try:
         while RUNNING:
+            # 新通道开启后，旧 ops 不再领取新的检查项；由 supervisor 建 task 处理
+            if architecture_enabled():
+                await asyncio.sleep(5)
+                continue
             # 当有空闲的Agent时，从redis中获取一个应用中的错误应用ID
             while len(tasks) < n_workers:
                 app_id = await asyncio.to_thread(get_error_app_id)

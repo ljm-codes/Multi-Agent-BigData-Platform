@@ -9,6 +9,21 @@ app:
   connect_to_cluster: false
   align_maven_jdk: true  # javac 是否按 Maven 的 Java 8 对齐
 
+task_architecture:
+  enabled: false              # 新 router/supervisor 启动开关；私图本身不依赖它
+  max_attempts: 3
+  concurrency_global: 1
+  concurrency_per_workspace: 1
+  lease_ttl_seconds: 120
+  creation_policy: ask_first  # auto | ask_first；workspace.settings 可覆盖
+  reminder_intervals_s: [600, 3600, 14400, 86400]
+  checker_intervals_s: [3600, 14400, 86400]
+  loop_window: 50
+  identical_cycle_threshold: 3
+  scan_interval_s: 15
+  hang_timeout_s: 1800
+  cancel_grace_s: 60
+
 cluster_env:
   # profile 文件实际路径：<storage_root>/<profile_id>/<revision>/
   storage_root: ./cluster_profiles

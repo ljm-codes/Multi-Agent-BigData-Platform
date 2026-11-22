@@ -33,6 +33,8 @@ export default defineConfig({
       '/cluster/projects': backend,
       // /project 是前端页面路由，只代理带子路径的接口
       '/project/': backend,
+      // /task 页面在 /manage/task；/task/ 全是任务板 API 和 WS
+      '/task/': { target: backend, changeOrigin: true, ws: true },
     },
   },
 })

@@ -15,6 +15,8 @@ from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import ToolMessage
 from langgraph.prebuilt.tool_node import ToolCallRequest
 
+from Tasks.work_cancel import raise_if_cancelled
+from Tasks.work_progress import touch_run_tool
 from Tools.tool_trace_store import ToolTraceStore, tool_trace_store
 
 
@@ -32,6 +34,16 @@ class ToolTraceMiddleware(AgentMiddleware):
         self.agent = agent
         self.store = store or tool_trace_store
 
+    async def awrap_model_call(
+            self, request, handler: Callable[[Any], Awaitable[Any]],
+    ) -> Any:
+        ctx = getattr(getattr(request, "runtime", None), "context", None)
+        thread_id = (str(ctx.get("thread_id") or "")
+                     if isinstance(ctx, dict)
+                     else str(getattr(ctx, "thread_id", "") or ""))
+        await raise_if_cancelled(thread_id)
+        return await handler(request)
+
     async def awrap_tool_call(
             self,
             request: ToolCallRequest,
@@ -42,6 +54,8 @@ class ToolTraceMiddleware(AgentMiddleware):
             thread_id = str(ctx.get("thread_id") or "")
         else:
             thread_id = str(getattr(ctx, "thread_id", "") or "")
+        # 工具尚未开始：安全点；取消标志在这里生效
+        await raise_if_cancelled(thread_id)
 
         call = getattr(request, "tool_call", None) or {}
         tool_name = str(_call_get(call, "name", "") or "")
@@ -55,6 +69,8 @@ class ToolTraceMiddleware(AgentMiddleware):
             trace_id=trace_id,
             args=args,
         )
+        # 工具开始也算一步，长工具执行期间不被误判卡死
+        await touch_run_tool(thread_id, f"{tool_name}:start")
 
         try:
             result = await handler(request)
@@ -70,4 +86,5 @@ class ToolTraceMiddleware(AgentMiddleware):
         output = result.content if isinstance(result, ToolMessage) else result
         status = "error" if getattr(result, "status", None) == "error" else "success"
         await self.store.finish(trace, output=output, status=status)
+        await touch_run_tool(thread_id, tool_name)
         return result

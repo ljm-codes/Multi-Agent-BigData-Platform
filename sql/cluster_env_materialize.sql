@@ -1,13 +1,9 @@
 -- 项目资源 materialize / drift
 BEGIN;
 
-ALTER TABLE public.admin_project DROP CONSTRAINT IF EXISTS admin_project_verify_status_check;
-ALTER TABLE public.admin_project ADD CONSTRAINT admin_project_verify_status_check
-    CHECK (verify_status IN ('unknown', 'passed', 'failed', 'error', 'stale'));
-
 CREATE TABLE cluster_env.project_resource (
     project_id              varchar(36) PRIMARY KEY
-                            REFERENCES public.admin_project(project_id) ON DELETE CASCADE,
+                            REFERENCES work.workspace(workspace_id) ON DELETE CASCADE,
     profile_id              bigint REFERENCES cluster_env.profile(id) ON DELETE SET NULL,
     profile_revision        integer,
     public_snapshot_id      bigint REFERENCES cluster_env.config_snapshot(id) ON DELETE SET NULL,
@@ -25,7 +21,7 @@ CREATE TABLE cluster_env.project_resource (
 CREATE TABLE cluster_env.config_drift (
     id                  bigserial PRIMARY KEY,
     scope               text NOT NULL CHECK (scope IN ('public', 'project')),
-    project_id          varchar(36) REFERENCES public.admin_project(project_id) ON DELETE CASCADE,
+    project_id          varchar(36) REFERENCES work.workspace(workspace_id) ON DELETE CASCADE,
     public_config_id    bigint REFERENCES cluster_env.public_config(id) ON DELETE CASCADE,
     expected_snapshot_id bigint REFERENCES cluster_env.config_snapshot(id) ON DELETE SET NULL,
     expected_hash       char(64),

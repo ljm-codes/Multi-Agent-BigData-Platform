@@ -1,6 +1,6 @@
 <script setup>
 import { computed, onMounted, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { useUserStore } from '@/stores/user'
 import CalendarPicker from '@/components/CalendarPicker.vue'
 import TimePicker from '@/components/TimePicker.vue'
@@ -30,7 +30,9 @@ import {
 } from '@/api/clusterEnv'
 
 const router = useRouter()
+const route = useRoute()
 const user = useUserStore()
+const embedded = computed(() => Boolean(route.meta.embedded))
 const isAdmin2 = computed(() => Number(user.permission ?? 0) === 2)
 
 const tab = ref('profiles')
@@ -486,7 +488,7 @@ watch(isAdmin2, (value) => {
 
 <template>
   <div class="env">
-    <header class="head">
+    <header v-if="!embedded" class="head">
       <button class="ghost" @click="router.push('/')">← 返回</button>
       <h1>集群环境</h1>
       <span class="muted">{{ user.username }} · 权限 {{ user.permission }}</span>

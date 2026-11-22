@@ -80,6 +80,8 @@ class OpsHandoverState(TypedDict):
 
 class DevelopAgentInputState(TypedDict):
     input_msg: str
+    # 系统事件：由 /ai/system-event 注入，作为尾部 SystemMessage 跑一轮 router
+    system_event: NotRequired[str]
     # 后台续跑时由感知层带入，用于中间件按任务取结果
     deep_task_id: NotRequired[str]
     is_background: NotRequired[bool]
@@ -99,6 +101,10 @@ class AgentDevelopInputState(TypedDict):
     project_name: NotRequired[str]
     # 项目登记表里的唯一键；initialize_project 成功后用它回填真实坐标
     project_id: NotRequired[str]
+    # worker run 归属，供 CVA 提交 operation_key 幂等
+    task_id: NotRequired[str]
+    run_id: NotRequired[str]
+    attempt_no: NotRequired[int]
     # 调度前系统校验的目录状态：{exists, has_code}，避免 Agent 先调工具才知道
     project_check: NotRequired[dict[str, Any]]
     error_msg: NotRequired[str]
@@ -124,6 +130,8 @@ class DevelopAgentMainState(MessagesState):
     thread_id: NotRequired[str]
     deep_task_id: NotRequired[str]
     is_background: NotRequired[bool]
+    # 本轮是 /ai/system-event 触发的系统事件，不派发任务、不更新项目 turn
+    is_system_event: NotRequired[bool]
     is_ops: NotRequired[bool]
     ops_handover: NotRequired[OpsHandoverState]
     source: NotRequired[str]
@@ -139,6 +147,11 @@ class DevelopAgentMainState(MessagesState):
     is_submit: NotRequired[bool]
     # 验证阶段的结构化报告；由 ver_end 回传，work_end 写进 metadata
     verification: NotRequired[dict[str, Any]]
+    # worker 私图专用：人工驳回后 CVA 子图回 dev
+    worker_repair: NotRequired[bool]
+    task_id: NotRequired[str]
+    run_id: NotRequired[str]
+    attempt_no: NotRequired[int]
     # 验证阶段；后台回流时从 CodeVerify 的 TaskOutcome.ver_status
     status: NotRequired[Literal["preliminary", "shallow", "deep", "done"]]
     # work_end 的产出；event streaming v3 的 stream.output() 读的是 state values
@@ -192,9 +205,18 @@ class CodeVerifyAgentInputState(TypedDict):
     background_msg: NotRequired[str]
     is_submit: NotRequired[bool]
     is_ops: NotRequired[bool]
+    # worker 私有图模式：ver_end 返回状态给父图（summary），不回流 dis_chat/work_end
+    is_worker: NotRequired[bool]
     status: NotRequired[Literal["preliminary", "shallow", "deep", "done"]]
     # 项目登记键；直连验证时从调度带进来，便于用量/状态落库关联
     project_id: NotRequired[str]
+    # worker run 归属，供提交 operation_key 幂等
+    task_id: NotRequired[str]
+    run_id: NotRequired[str]
+    attempt_no: NotRequired[int]
+    # 同一 verify thread 上的只读追问
+    is_consult: NotRequired[bool]
+    consult_question: NotRequired[str]
 
 
 class CodeVerifyAgentMainState(MessagesState):
@@ -224,6 +246,9 @@ class CodeVerifyAgentMainState(MessagesState):
     mermaid_retry_num: NotRequired[int]
     is_submit: NotRequired[bool]
     is_ops: NotRequired[bool]
+    is_worker: NotRequired[bool]
+    # 人工驳回后 worker 图回 dev；由 ver_end 带给 summary 的条件边
+    worker_repair: NotRequired[bool]
     verify_end_msg: NotRequired[str]
     # ver_submit 回传给 ver_end 的字段；
     type: NotRequired[Literal["info", "warn", "error"]]
@@ -241,6 +266,12 @@ class CodeVerifyAgentMainState(MessagesState):
     pending_deep_tool_call_id: NotRequired[str]
     pending_deep_call: NotRequired[dict[str, Any]]
     code_summary: NotRequired[dict[str, Any]]
+    # worker run 归属，供提交 operation_key 幂等
+    task_id: NotRequired[str]
+    run_id: NotRequired[str]
+    attempt_no: NotRequired[int]
+    is_consult: NotRequired[bool]
+    consult_question: NotRequired[str]
 
 
 # 结束状态

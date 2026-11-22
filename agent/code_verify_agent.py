@@ -28,7 +28,7 @@ from langchain.agents.middleware import ModelRequest, ModelResponse
 from langchain.chat_models import init_chat_model
 from langchain_core.messages import HumanMessage, SystemMessage, AIMessage, ToolMessage, RemoveMessage
 from langgraph.constants import START
-from langgraph.graph import StateGraph
+from langgraph.graph import END, StateGraph
 from langgraph.prebuilt import ToolNode
 from langgraph.runtime import Runtime
 from langgraph.types import Command, interrupt
@@ -38,6 +38,12 @@ from SPO.main_agent_state_model import CodeVerifyAgentInputState, CodeVerifyAgen
 from SPO.postgresql_model import AppFileIndex
 from Tasks.background_broker import background_broker
 from Tasks.project_registry import admin_id_of, project_registry
+from Tasks.work_registry import architecture_enabled
+from Tasks.work_submit import (
+    get_submit_state, mark_submit_failed, mark_submit_result,
+    mark_submit_started,
+)
+from Tasks.work_submit_record import record_submit
 from Tasks.verification_registry import VerificationReporter, verification_registry
 from Tasks.build_run_custom_tasks import TaskSupervisor
 from Tools import code_commit, node_ssh
@@ -672,9 +678,9 @@ async def _submit_target_code(
     source_dir = _commit_public_dir(source_type, root, rel)
 
     if not await _save_app_file_idx(
-        app_name=app_name, app_type=app_type, commit_cmd=commit_cmd,
-        source_type=source_type, source_dir=source_dir,
-        project_id=project_id, idx_type="brief",
+            app_name=app_name, app_type=app_type, commit_cmd=commit_cmd,
+            source_type=source_type, source_dir=source_dir,
+            project_id=project_id, idx_type="brief",
     ):
         logger.error("写入 code.app_file_idx 失败（不影响后续上传）")
 
@@ -839,9 +845,9 @@ def _pick_flink_jar(target_path: Path) -> Path | None:
     candidates = [
         f for f in target_path.glob("*.jar")
         if f.is_file()
-        and not f.name.startswith("original-")
-        and not re.search(r"-(sources|javadoc|tests?|shaded-classes)\.jar$", f.name,
-                          re.IGNORECASE)
+           and not f.name.startswith("original-")
+           and not re.search(r"-(sources|javadoc|tests?|shaded-classes)\.jar$", f.name,
+                             re.IGNORECASE)
     ]
     return max(candidates, key=lambda p: p.stat().st_size) if candidates else None
 
@@ -1320,7 +1326,13 @@ def _splicing_doc(doc_info: dict) -> dict:
 
 
 # --------------- nodes ---------------
-def _verify_input_handler(state: CodeVerifyAgentInputState) -> CodeVerifyAgentMainState:
+def _verify_input_handler(state: CodeVerifyAgentInputState) -> CodeVerifyAgentMainState | dict[str, Any]:
+    if state.get("is_consult"):
+        question = str(state.get("consult_question") or "").strip()
+        return {
+            "messages": [HumanMessage(content=question)],
+            "is_consult": True,
+        }
     logger.debug("埋点：正在进行验证")
     task_list = state.get("original_task_list") or []
     app_type = state.get("app_type")
@@ -1348,8 +1360,12 @@ def _verify_input_handler(state: CodeVerifyAgentInputState) -> CodeVerifyAgentMa
         mermaid_retry_num=0,  # 每次质检只允许重修一次流程图
         is_submit=state.get("is_submit", False),
         is_ops=state.get("is_ops", False),
+        is_worker=state.get("is_worker", False),
         status=state.get("status", "preliminary"),
         project_id=state.get("project_id"),
+        task_id=state.get("task_id"),
+        run_id=state.get("run_id"),
+        attempt_no=state.get("attempt_no"),
         # 每次质检重新累计；channel 会跨 invoke 保留，必须显式清空
         usage_metadata=None,
         response_metadata=None,
@@ -1443,12 +1459,21 @@ async def _verify_agent_chat(state: CodeVerifyAgentMainState, runtime: Runtime) 
     return commands
 
 
+def _parent_command(
+        state: CodeVerifyAgentMainState, runtime: Runtime, *,
+        goto: str, update: dict[str, Any],
+) -> Command:
+    """worker 模式回到本图的 ver_end；旧链路才回流父图的 dis_chat/work_end。"""
+    if state.get("is_worker"):
+        return Command(goto="ver_end", update=update)
+    return Command(graph=Command.PARENT, goto=goto, update=update)
+
+
 def _route_error(state: CodeVerifyAgentMainState, runtime: Runtime, desc: str,
                  verify_id: str, usage_metadata: dict, response_metadata: dict,
                  from_: str = "ver_chat") -> Command:
-    return Command(
-        graph=Command.PARENT,
-        goto="work_end",
+    return _parent_command(
+        state, runtime, goto="work_end",
         update={
             "type": "error",
             "desc": desc,
@@ -1460,7 +1485,7 @@ def _route_error(state: CodeVerifyAgentMainState, runtime: Runtime, desc: str,
             "id": verify_id,
             "usage_metadata": usage_metadata,
             "response_metadata": response_metadata,
-        }
+        },
     )
 
 
@@ -1780,6 +1805,18 @@ def _cva_no_tool_route(state: CodeVerifyAgentMainState, update: dict[str, Any],
         })
 
     if state.get("is_submit") and status in ("deep", "done"):
+        shallow = state.get("shallow_result")
+        deep = state.get("deep_result")
+        # 强制闸门：shallow/deep 都必须存在且没有失败用例，才允许进 ver_submit
+        shallow_failed = shallow is None or _deep_has_failures(shallow)
+        deep_failed = deep is None or _deep_has_failures(deep)
+        if shallow_failed or deep_failed:
+            return Command(goto="ver_end", update={
+                **update, **clean, **submit_info,
+                "type": "error",
+                "verify_end_msg": ("验证未全部通过，系统禁止提交。"
+                                   "请先修复失败用例并重新运行 shallow/deep 验证。"),
+            })
         return Command(goto="ver_submit", update={**update, **clean, **submit_info})
     submit_info["from_"] = "ver_dispatch"
     return Command(goto="ver_end", update={**update, **clean, **submit_info})
@@ -1791,7 +1828,7 @@ def _verify_tool_gateway(state: CodeVerifyAgentMainState, runtime: Runtime) -> C
     parent_update = update.pop("__parent_update__", None)
     if parent_update is not None:
         parent_goto = update.pop("__parent_goto__", "work_end")
-        return Command(graph=Command.PARENT, goto=parent_goto, update=parent_update)
+        return _parent_command(state, runtime, goto=parent_goto, update=parent_update)
     update.pop("__parent_goto__", None)
 
     remaining = list(state.get("remaining_tool_calls") or [])
@@ -2059,9 +2096,8 @@ def _verify_manual(state: dict, runtime: Runtime) -> Command:
     usage_metadata = code_summary.get("usage_metadata")
     response_metadata = code_summary.get("response_metadata") or {}
     if not isinstance(manual_answer, dict):
-        return Command(
-            graph=Command.PARENT,
-            goto="work_end",
+        return _parent_command(
+            state, runtime, goto="work_end",
             update={
                 "type": "error",
                 "desc": "人工回复格式错误，传入的必须是字典格式",
@@ -2073,12 +2109,11 @@ def _verify_manual(state: dict, runtime: Runtime) -> Command:
                 "id": verify_id,
                 "usage_metadata": usage_metadata,
                 "response_metadata": response_metadata,
-            }
+            },
         )
     if manual_answer.get("force_terminate"):
-        return Command(
-            graph=Command.PARENT,
-            goto="work_end",
+        return _parent_command(
+            state, runtime, goto="work_end",
             update={
                 "type": "info",
                 "desc": "人工强制终止任务",
@@ -2090,13 +2125,12 @@ def _verify_manual(state: dict, runtime: Runtime) -> Command:
                 "id": verify_id,
                 "usage_metadata": usage_metadata,
                 "response_metadata": response_metadata,
-            }
+            },
         )
     is_pass = manual_answer.get("pass")
     if not isinstance(is_pass, bool):
-        return Command(
-            graph=Command.PARENT,
-            goto="work_end",
+        return _parent_command(
+            state, runtime, goto="work_end",
             update={
                 "type": "error",
                 "desc": "pass 必须是布尔值 true/false",
@@ -2108,7 +2142,7 @@ def _verify_manual(state: dict, runtime: Runtime) -> Command:
                 "id": verify_id,
                 "usage_metadata": usage_metadata,
                 "response_metadata": response_metadata,
-            }
+            },
         )
     if is_pass:
         deep_commands = code_summary.get("deep_commands", [])
@@ -2141,27 +2175,27 @@ def _verify_manual(state: dict, runtime: Runtime) -> Command:
         goto = "data_analysis" if code_summary.get("source") == "data_analysis_agent" else "data_develop"
         original_task_list = code_summary.get("original_task_list") or []
         ledger = usage_ledger_message("code_verify", usage_metadata, response_metadata)
-        return Command(
-            graph=Command.PARENT,
-            goto=goto,
-            update={
-                "human_suggestion": manual_answer.get("msg"),
-                "date": date,
-                "project_name": p_name,
-                "app_type": app_type,
-                "original_task_list": original_task_list,
-                "task_list": original_task_list,
-                "task_num": len(original_task_list),
-                "repair_num": 1 if not code_summary.get("repair_num") else code_summary.get("repair_num") + 1,
-                "is_repair": True,
-                # 打回开发时这轮质检的消耗也要记账，否则下一轮 ver_handler 清零后就丢了
-                **({"messages": [ledger]} if ledger else {}),
-            }
-        )
+        update = {
+            "human_suggestion": manual_answer.get("msg"),
+            "date": date,
+            "project_name": p_name,
+            "app_type": app_type,
+            "original_task_list": original_task_list,
+            "task_list": original_task_list,
+            "task_num": len(original_task_list),
+            "repair_num": 1 if not code_summary.get("repair_num") else code_summary.get("repair_num") + 1,
+            "is_repair": True,
+            # 打回开发时这轮质检的消耗也要记账，否则下一轮 ver_handler 清零后就丢了
+            **({"messages": [ledger]} if ledger else {}),
+        }
+        if state.get("is_worker"):
+            # worker 图没有 data_develop 父节点；交给 ver_end 回 summary/dev
+            update["worker_repair"] = True
+            return Command(goto="ver_end", update=update)
+        return Command(graph=Command.PARENT, goto=goto, update=update)
     else:
-        return Command(
-            graph=Command.PARENT,
-            goto="work_end",
+        return _parent_command(
+            state, runtime, goto="work_end",
             update={
                 "type": "error",
                 "desc": "填写错误，或者当pass为false时，没有填写建议",
@@ -2173,7 +2207,7 @@ def _verify_manual(state: dict, runtime: Runtime) -> Command:
                 "id": verify_id,
                 "usage_metadata": usage_metadata,
                 "response_metadata": response_metadata,
-            }
+            },
         )
 
 
@@ -2187,10 +2221,12 @@ async def _verify_submit(state: dict, runtime: Runtime) -> Command:
     # 上游 Send 里两种写法都兼容：老版本叫 p_name，新版本叫 project_name
     p_name = state.get("project_name") or state.get("p_name")
     app_type = state.get("app_type")
+    task_id = str(state.get("task_id") or "")
+    run_id = str(state.get("run_id") or "")
+    attempt_no = int(state.get("attempt_no") or 0)
     if not date or not p_name or not app_type:
-        return Command(
-            graph=Command.PARENT,
-            goto="work_end",
+        return _parent_command(
+            state, runtime, goto="work_end",
             update={
                 "type": "error",
                 "desc": f"提交信息不完整: date={date!r}, project_name={p_name!r}, app_type={app_type!r}",
@@ -2202,7 +2238,7 @@ async def _verify_submit(state: dict, runtime: Runtime) -> Command:
                 "id": verify_id,
                 "usage_metadata": usage_metadata,
                 "response_metadata": response_metadata,
-            }
+            },
         )
     # 在这里提前读取 redis 注册信息，用于中断前登记参考命令
     redis_key = _handler_redis_key(app_type, p_name)
@@ -2277,7 +2313,12 @@ async def _verify_submit(state: dict, runtime: Runtime) -> Command:
                 }
             )
 
-    answer = interrupt("请再次确认是否需要自动提交应用到真实环境")  # 人工回传 "yes"/"no" "yes" -> 自动提交 "no" -> 手动提交
+    answer = interrupt({
+        "gate_kind": "submit",
+        "question": "请再次确认是否需要自动提交应用到真实环境",
+        "app_type": app_type,
+        "app_name": app_name,
+    })  # 人工回传 "yes"/"no" "yes" -> 自动提交 "no" -> 手动提交
     answer_norm = answer.strip().lower() if isinstance(answer, str) else ""
     try:
         # 恢复时 LangGraph 会从头重跑本节点，删除必须放在 interrupt 之后
@@ -2303,9 +2344,8 @@ async def _verify_submit(state: dict, runtime: Runtime) -> Command:
             }
         )
     if answer_norm not in {"yes", "y"}:
-        return Command(
-            graph=Command.PARENT,
-            goto="work_end",
+        return _parent_command(
+            state, runtime, goto="work_end",
             update={
                 "type": "error",
                 "desc": f"提交确认只能回传 yes 或 no，收到的是 {answer!r}",
@@ -2317,8 +2357,45 @@ async def _verify_submit(state: dict, runtime: Runtime) -> Command:
                 "id": verify_id,
                 "usage_metadata": usage_metadata,
                 "response_metadata": response_metadata,
-            }
+            },
         )
+    op_key = (f"{task_id}:{attempt_no}:submit"
+              if task_id and run_id and attempt_no else "")
+    if op_key:
+        existing = await get_submit_state(run_id, op_key)
+        if existing and existing.get("state") == "done":
+            return Command(goto="ver_end", update={
+                "type": "info",
+                "submit_desc": "已提交（operation_key 幂等命中，未重复提交）",
+                "from_": "ver_submit",
+                "thread_id": runtime.context.thread_id,
+                "date": date,
+                "project_name": p_name,
+                "app_type": app_type,
+                "verify_end_msg": verify_end_msg,
+                "id": verify_id,
+                "project_id": project_id,
+                "usage_metadata": usage_metadata,
+                "response_metadata": response_metadata,
+            })
+        if existing and existing.get("state") == "started":
+            return Command(goto="ver_end", update={
+                "type": "error",
+                "submit_desc": ("上次提交在未知状态中断，请人工确认是否已提交；"
+                                "系统不会自动重试，避免重复提交"),
+                "from_": "ver_submit",
+                "thread_id": runtime.context.thread_id,
+                "date": date,
+                "project_name": p_name,
+                "app_type": app_type,
+                "verify_end_msg": verify_end_msg,
+                "id": verify_id,
+                "project_id": project_id,
+                "usage_metadata": usage_metadata,
+                "response_metadata": response_metadata,
+            })
+        await mark_submit_started(run_id, op_key)
+
     try:
         if app_type == "flink":
             # 当前 flink 为 java代码进行编写，因此上传 jar 包到对应的集群即可
@@ -2339,6 +2416,28 @@ async def _verify_submit(state: dict, runtime: Runtime) -> Command:
     except Exception as e:
         logger.error(f"提交应用失败{type(e).__name__}: {e}")
         res = {"type": "error", "msg": f"提交应用失败{type(e).__name__}: {e}", "app_type": app_type}
+    if op_key:
+        if isinstance(res, dict) and res.get("type") == "error":
+            await mark_submit_failed(run_id, op_key, res)
+        else:
+            await mark_submit_result(run_id, op_key, res)
+    if task_id and run_id and project_id:
+        await record_submit(
+            task_id=task_id,
+            workspace_id=str(project_id),
+            run_id=run_id,
+            admin_id=admin_id_of(runtime.context.user_id),
+            submit_mode="run",
+            app_type=str(app_type),
+            app_name=str(app_name),
+            operation_key=op_key or None,
+            command=str(res.get("command") or "") if isinstance(res, dict) else "",
+            verified=True,
+            warned=False,
+            gate_id=None,
+            submitted_by=None,
+            result=res,
+        )
     return Command(
         goto="ver_end",
         update={
@@ -2358,8 +2457,27 @@ async def _verify_submit(state: dict, runtime: Runtime) -> Command:
     )
 
 
-async def _verify_end(state: dict, runtime: Runtime) -> Command:
-    """这里结束验证，将信息传到上游"""
+async def _verify_consult(state: dict, runtime: Runtime) -> dict[str, Any]:
+    """同一 verify thread 上的只读追问：只读消息，不跑验证/提交。"""
+    messages = [SystemMessage(content=_verify_system_prompt),
+                *(state.get("messages") or [])]
+    answer = ""
+    try:
+        result = await _verify_model.ainvoke(messages)
+        answer = extract_text_content(result).strip()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("verify consult 失败：%s: %s",
+                       type(exc).__name__, exc)
+    return {
+        "desc": answer,
+        "type": "info",
+        "is_consult": True,
+        "messages": [AIMessage(content=answer, name="ver:consult")],
+    }
+
+
+async def _verify_end(state: dict, runtime: Runtime) -> Command | dict[str, Any]:
+    """这里结束验证；worker 模式返回 state 给私图的 summary，不回流 dis_chat。"""
     verify_end_msg = state.get("verify_end_msg", "")
     submit_desc = state.get("submit_desc")
     date = state.get("date")
@@ -2417,8 +2535,31 @@ async def _verify_end(state: dict, runtime: Runtime) -> Command:
         await project_registry.update_verification(
             str(project_id), admin_id=admin_id,
             verify_status=verify_status, status=project_status,
+            # worker 私图里 task.status 只归 supervisor；旧链路才允许写
+            write_task_status=not (architecture_enabled() or state.get("is_worker")),
         )
 
+    if state.get("is_worker"):
+        # 私图出口：worker 的 ver_end 直接进 summary；外层没有 dis_chat/work_end
+        worker_msg = state.get("desc") or out_msg
+        return {
+            "messages": [AIMessage(content=worker_msg, name=f"ver:{from_}",
+                                   id=verify_id,
+                                   usage_metadata=usage_metadata,
+                                   response_metadata=response_metadata)],
+            **({"verification": verification} if verification else {}),
+            "type": submit_type or "info",
+            "desc": worker_msg,
+            "from_": from_ or "ver_end",
+            "thread_id": runtime.context.thread_id,
+            "app_type": app_type,
+            "date": date,
+            "project_name": p_name,
+            "id": verify_id,
+            "usage_metadata": usage_metadata,
+            "response_metadata": response_metadata,
+            **({"worker_repair": True} if state.get("worker_repair") else {}),
+        }
     if state.get("is_ops"):
         # 运维转交：结果直接交父图 work_end，由 dev_handover 写回 AgentRun
         return Command(
@@ -2461,14 +2602,31 @@ _verify_builder.add_node("ver_chat", cast("StateNode", _verify_agent_chat))
 _verify_builder.add_node("ver_tool_gateway", cast("StateNode", _verify_tool_gateway))
 _verify_builder.add_node("ver_manual", cast("StateNode", _verify_manual))
 _verify_builder.add_node("ver_submit", cast("StateNode", _verify_submit))
+_verify_builder.add_node("ver_consult", cast("StateNode", _verify_consult))
 _verify_builder.add_node("tools", ToolNode(
     tools=code_verify_agent_tools,
     awrap_tool_call=chain_tool_call_wrappers(verify_agent_middleware)
 ))
 _verify_builder.add_node("ver_end", cast("StateNode", _verify_end))
 
+
+def _route_after_verify_input(state: CodeVerifyAgentMainState) -> str:
+    return "ver_consult" if state.get("is_consult") else "ver_chat"
+
+
 _verify_builder.add_edge(START, "ver_handler")
-_verify_builder.add_edge("ver_handler", "ver_chat")
+_verify_builder.add_conditional_edges(
+    "ver_handler", _route_after_verify_input,
+    {"ver_chat": "ver_chat", "ver_consult": "ver_consult"})
 _verify_builder.add_edge("ver_chat", "ver_tool_gateway")
 _verify_builder.add_edge("tools", "ver_tool_gateway")
+_verify_builder.add_edge("ver_consult", END)
 verify_agent = _verify_builder.compile()
+work_verify_agent = None
+
+
+def compile_work_verify_agent(checkpointer=None):
+    """worker 用：CVA 作为 root graph，带自己的 checkpointer/thread。"""
+    global work_verify_agent
+    work_verify_agent = _verify_builder.compile(checkpointer=checkpointer)
+    return work_verify_agent

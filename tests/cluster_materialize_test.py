@@ -21,7 +21,7 @@ from SPO.cluster_env_model import (
     ProjectResource,
     PublicConfig,
 )
-from SPO.postgresql_model import AdminProject
+from SPO.work_model import WorkWorkspace
 from Tools.db import SessionLocal
 from load_config.config import ROOT_BASE_DIR_PATH
 from services.cluster_materialize import (
@@ -55,11 +55,11 @@ class ClusterMaterializeTest(unittest.TestCase):
         self.target = (ROOT_BASE_DIR_PATH / "tmp_code" / "flink" /
                        "2026-11-15" / self.project_name / "src/main/resources")
         with SessionLocal() as session:
-            session.add(AdminProject(
-                project_id=self.project_id, admin_id=1, thread_id="test",
+            session.add(WorkWorkspace(
+                workspace_id=self.project_id, admin_id=1,
                 title="test", description="", summary="", app_type="flink",
                 project_date="2026-11-15", project_name=self.project_name,
-                status="active", verify_status="unknown",
+                status="active", verify_status="unknown", settings={},
             ))
             session.commit()
 
@@ -126,8 +126,8 @@ class ClusterMaterializeTest(unittest.TestCase):
             session.execute(delete(ClusterInfo).where(
                 ClusterInfo.id == self.cluster_id
             ))
-            session.execute(delete(AdminProject).where(
-                AdminProject.project_id == self.project_id
+            session.execute(delete(WorkWorkspace).where(
+                WorkWorkspace.workspace_id == self.project_id
             ))
             session.execute(delete(EnvEvent).where(EnvEvent.created_at >= self.start))
             session.commit()
@@ -154,7 +154,7 @@ class ClusterMaterializeTest(unittest.TestCase):
         self.assertEqual(kept["verify_status"], "stale")
         with SessionLocal() as session:
             project = session.execute(
-                select(AdminProject).where(AdminProject.project_id == self.project_id)
+                select(WorkWorkspace).where(WorkWorkspace.workspace_id == self.project_id)
             ).scalar_one()
             self.assertEqual(project.verify_status, "stale")
 

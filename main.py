@@ -46,6 +46,7 @@ from routers.cluster_public import route as cluster_public_route
 from routers.cluster_archive import route as cluster_archive_route
 from routers.cluster_project import route as cluster_project_route
 from routers.summary_project import route as summary_project_route
+from routers.task_board import route as task_board_route
 
 
 main_graph = None
@@ -64,7 +65,8 @@ whitelist = {"/auth/admin/recommend/register", "/auth/admin/login", "/open/app/g
              "/favicon.ico"}
 # 只保护这三组接口；其余路径（静态资源、/admin 这种 SPA 路由）一律放行 ——
 # 浏览器直接访问页面时不会带 Authorization 头，拦了就打不开
-_PROTECTED_PREFIXES = ("/ai/", "/auth/admin/", "/open/app/", "/ops/", "/cluster/", "/project/")
+_PROTECTED_PREFIXES = ("/ai/", "/auth/admin/", "/open/app/", "/ops/", "/cluster/",
+                       "/project/", "/task/")
 
 if not os.path.isdir(ROOT_BASE_DIR_PATH / 'cache'):
     os.makedirs(ROOT_BASE_DIR_PATH / 'cache')
@@ -237,6 +239,7 @@ async def lifespan(api: FastAPI):
     global checker_task
     global ops_task
     global perception_task
+    work_supervisor_ready = False
     if _is_conn_cluster:
         from agent._operations_agent import get_ops_agent, ops_graph_scope
         ops_scope = ops_graph_scope()
@@ -275,6 +278,20 @@ async def lifespan(api: FastAPI):
                     perception_broadcast(), name="PerceptionBroadcast")
             except Exception as e:
                 logger.error(f"启动运维流程失败：{e}, 但你仍能使用，但是对应的运维功能将无法使用")
+        # 新 supervisor 默认关闭；只开 flag 时才加载 worker 图
+        try:
+            from Tasks.work_registry import architecture_enabled
+            if architecture_enabled():
+                from Tasks.work_supervisor import work_supervisor
+                from agent.work_worker_graph import compile_worker_graph, run_worker
+                # 通道开才编译私图并共用 main_graph 的 checkpointer
+                compile_worker_graph(
+                    checkpointer=getattr(main_graph, "checkpointer", None))
+                work_supervisor.set_runner(run_worker)
+                work_supervisor_ready = await work_supervisor.start()
+                logger.info("WorkSupervisor %s", "已启动" if work_supervisor_ready else "未启动")
+        except Exception as exc:  # noqa: BLE001
+            logger.error("WorkSupervisor 启动失败：%s: %s", type(exc).__name__, exc)
         logger.info("=" * 60)
         logger.info("FastAPI 应用已【完全启动成功】！")
         logger.info("主页: http://127.0.0.1:8000")
@@ -288,6 +305,13 @@ async def lifespan(api: FastAPI):
             if perception_task is not None:
                 perception_task.cancel()
         finally:
+            if work_supervisor_ready:
+                try:
+                    from Tasks.work_supervisor import work_supervisor
+                    await work_supervisor.stop()
+                except Exception as exc:  # noqa: BLE001
+                    logger.error("WorkSupervisor 关闭失败：%s: %s",
+                                 type(exc).__name__, exc)
             perceptron = getattr(api.state, "perceptron", None)
             if perceptron is not None:
                 await perceptron.stop()
@@ -370,6 +394,7 @@ def start_app():
     app.include_router(cluster_archive_route, prefix="/cluster", tags=["集群环境-归档"])
     app.include_router(cluster_project_route, prefix="/cluster", tags=["集群环境-项目资源"])
     app.include_router(summary_project_route, prefix="/project", tags=["项目情况"])
+    app.include_router(task_board_route, prefix="/task", tags=["任务板"])
 
     @app.get("/ops", include_in_schema=False)
     async def ops_page():

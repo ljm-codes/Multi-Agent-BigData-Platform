@@ -7,7 +7,7 @@ from pathlib import Path
 from sqlalchemy import select, and_
 
 from SPO.cluster_env_model import ProjectResource
-from SPO.postgresql_model import AdminProject
+from SPO.work_model import WorkWorkspace
 from Tools.db import SessionLocal
 from Tools.log_settings import LogSetting
 from services.cluster_materialize import check_project, _project_target
@@ -39,10 +39,10 @@ def _signature(target: Path) -> tuple:
 def _target_and_baseline(admin_id: int, project_id: str):
     with SessionLocal() as session:
         project = session.execute(
-            select(AdminProject).where(
+            select(WorkWorkspace).where(
                 and_(
-                    AdminProject.project_id == project_id,
-                    AdminProject.admin_id == int(admin_id),
+                    WorkWorkspace.workspace_id == project_id,
+                    WorkWorkspace.admin_id == int(admin_id),
                 )
             )
         ).scalar_one_or_none()

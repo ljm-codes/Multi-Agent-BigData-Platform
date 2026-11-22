@@ -21,7 +21,7 @@ from SPO.cluster_env_model import (
     ProjectResource,
     PublicConfig,
 )
-from SPO.postgresql_model import AdminProject
+from SPO.work_model import WorkWorkspace
 from Tools.db import SessionLocal
 from Tools.log_settings import LogSetting
 from load_config.config import ROOT_BASE_DIR_PATH
@@ -41,16 +41,16 @@ logger = LogSetting.create(__name__)
 _IGNORED_NAMES = {".DS_Store", "Thumbs.db"}
 
 
-def _project(session, project_id: str) -> AdminProject:
+def _project(session, project_id: str) -> WorkWorkspace:
     project = session.execute(
-        select(AdminProject).where(AdminProject.project_id == project_id)
+        select(WorkWorkspace).where(WorkWorkspace.workspace_id == project_id)
     ).scalar_one_or_none()
     if project is None:
         raise ProfileStoreError("项目不存在", "not_found")
     return project
 
 
-def _project_target(project: AdminProject) -> tuple[str, Path]:
+def _project_target(project: WorkWorkspace) -> tuple[str, Path]:
     if not project.app_type or not project.project_date or not project.project_name:
         raise ProfileStoreError("项目缺少 app_type/project_date/project_name", "invalid")
     relative = (Path("tmp_code") / project.app_type / project.project_date /
@@ -174,7 +174,7 @@ def local_project_resources(admin_id: int, project_id: str) -> tuple[str, dict[s
     return target_rel, contents
 
 
-def _refresh_baseline(session, project: AdminProject, resource: ProjectResource, *,
+def _refresh_baseline(session, project: WorkWorkspace, resource: ProjectResource, *,
                       source: str, reason: str, actor: int) -> dict:
     """用户显式替换/删除资源后，重算整个项目 resources 的基线。"""
     target_rel, target = _project_target(project)
@@ -189,10 +189,10 @@ def _refresh_baseline(session, project: AdminProject, resource: ProjectResource,
     }
     if hashes:
         snapshot = snapshot_store.create_snapshot(
-            session, scope="project", scope_key=f"project:{project.project_id}",
+            session, scope="project", scope_key=f"project:{project.workspace_id}",
             files=contents, extra_files=extra, file_sources=sources,
             public_config_id=previous.public_config_id if previous else None,
-            profile_id=resource.profile_id, project_id=project.project_id,
+            profile_id=resource.profile_id, project_id=project.workspace_id,
             source=source, parent=previous, actor=actor, reason=reason, relaxed=True,
         )
         resource.materialized_snapshot_id = snapshot.id
@@ -209,7 +209,7 @@ def _refresh_baseline(session, project: AdminProject, resource: ProjectResource,
     resource.target_path = target_rel
     project.verify_status = "stale"
     session.add(EnvEvent(
-        event_type="keep", project_id=project.project_id, actor=actor, reason=reason,
+        event_type="keep", project_id=project.workspace_id, actor=actor, reason=reason,
         diff={"kind": source, "snapshot_id": snapshot_id, "files": sorted(hashes)},
     ))
     return {"snapshot_id": snapshot_id, "files": sorted(hashes),
@@ -393,7 +393,7 @@ def materialize_project(admin_id: int, project_id: str, *,
                 )
                 profile.current_snapshot_id = profile_snapshot.id
 
-            previous = session.get(ProjectResource, project.project_id)
+            previous = session.get(ProjectResource, project.workspace_id)
             parent = session.get(ConfigSnapshot, previous.materialized_snapshot_id) \
                 if previous is not None and previous.materialized_snapshot_id else None
             project_snapshot = snapshot_store.create_snapshot(

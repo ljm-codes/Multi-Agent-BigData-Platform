@@ -150,3 +150,10 @@ export function resume({ userId, threadId, answer }) {
     body: { user_id: userId, thread_id: threadId, answer },
   })
 }
+
+export function sendSystemEvent({ threadId, event }) {
+  return request('/ai/system-event', {
+    method: 'POST',
+    body: { thread_id: threadId, event },
+  })
+}

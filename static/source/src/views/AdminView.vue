@@ -1,11 +1,13 @@
 <script setup>
 import { computed, onMounted, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { useUserStore } from '@/stores/user'
 import { buildRecommendLink, listUsers, setAccountStatus, updateUser } from '@/api/admin'
 
 const router = useRouter()
+const route = useRoute()
 const user = useUserStore()
+const embedded = computed(() => Boolean(route.meta.embedded))
 
 const tab = ref('active')
 const users = ref([])
@@ -132,7 +134,7 @@ watch(tab, load)
 
 <template>
   <div class="admin">
-    <header class="head">
+    <header v-if="!embedded" class="head">
       <button class="ghost" @click="router.push('/')">← 返回</button>
       <h1>用户管理</h1>
       <button class="ghost small" @click="router.push('/cluster')">集群环境</button>

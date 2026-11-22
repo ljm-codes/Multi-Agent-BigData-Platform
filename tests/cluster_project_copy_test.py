@@ -25,7 +25,7 @@ from SPO.cluster_env_model import (
     ProjectResource,
     PublicConfig,
 )
-from SPO.postgresql_model import AdminProject, AdminProjectConversation
+from SPO.work_model import WorkTask, WorkTurn, WorkWorkspace
 from Tasks.project_registry import project_registry
 from Tools.db import SessionLocal
 from Tools.node_ssh import SshResult
@@ -61,15 +61,22 @@ class ClusterProjectCopyTest(unittest.TestCase):
         self.start = datetime.now(timezone.utc)
 
         self.project_id = str(uuid.uuid4())
+        self.task_id = str(uuid.uuid4())
         self.project_name = f"__proj_{uuid.uuid4().hex}"
         self.target = (ROOT_BASE_DIR_PATH / "tmp_code" / "flink" /
                        "2026-11-15" / self.project_name / "src/main/resources")
         with SessionLocal() as session:
-            session.add(AdminProject(
-                project_id=self.project_id, admin_id=1, thread_id="test",
+            session.add(WorkWorkspace(
+                workspace_id=self.project_id, admin_id=1,
                 title="test", description="", summary="", app_type="flink",
                 project_date="2026-11-15", project_name=self.project_name,
-                status="active", verify_status="unknown",
+                status="active", verify_status="unknown", settings={},
+            ))
+            session.flush()
+            session.add(WorkTask(
+                task_id=self.task_id, workspace_id=self.project_id, admin_id=1,
+                title="test", goal="", status="active", source="human",
+                origin_thread_id="test",
             ))
             session.commit()
 
@@ -125,11 +132,10 @@ class ClusterProjectCopyTest(unittest.TestCase):
                 ClusterProfile.id == self.profile_id
             ))
             session.execute(delete(ClusterInfo).where(ClusterInfo.id == self.cluster_id))
-            session.execute(delete(AdminProjectConversation).where(
-                AdminProjectConversation.project_id == self.project_id
-            ))
-            session.execute(delete(AdminProject).where(
-                AdminProject.project_id == self.project_id
+            session.execute(delete(WorkTurn).where(WorkTurn.task_id == self.task_id))
+            session.execute(delete(WorkTask).where(WorkTask.workspace_id == self.project_id))
+            session.execute(delete(WorkWorkspace).where(
+                WorkWorkspace.workspace_id == self.project_id
             ))
             session.execute(delete(EnvEvent).where(EnvEvent.created_at >= self.start))
             session.commit()
@@ -207,21 +213,22 @@ class ClusterProjectCopyTest(unittest.TestCase):
         with self.assertRaises(ProfileStoreError):
             profile_store.delete_profile(1, self.profile_id)
 
-    def test_delete_thread_archives_last_project(self):
+    def test_delete_thread_keeps_project(self):
         with SessionLocal() as session:
-            session.add(AdminProjectConversation(
-                project_id=self.project_id, thread_id="thread-x",
-                start_message_id="m1",
+            session.add(WorkTurn(
+                admin_id=1, thread_id="thread-x", human_message_id="m1",
+                task_id=self.task_id, assigned_by="human", meta={},
             ))
             session.commit()
         result = asyncio.run(project_registry.handle_thread_delete("thread-x", 1))
         self.assertEqual(result["segments"], 1)
-        self.assertEqual([item["project_id"] for item in result["archived"]], [self.project_id])
+        self.assertEqual(result["archived"], [])
+        self.assertIn(self.project_id, result["kept"])
         with SessionLocal() as session:
-            project = session.execute(select(AdminProject).where(
-                AdminProject.project_id == self.project_id
+            project = session.execute(select(WorkWorkspace).where(
+                WorkWorkspace.workspace_id == self.project_id
             )).scalar_one()
-            self.assertEqual(project.status, "archived")
+            self.assertEqual(project.status, "active")
 
     def test_guard_content_hash_ignores_delete_readd_same_content(self):
         materialize_project(1, self.project_id, profile_id=self.profile_id, reason="profile")

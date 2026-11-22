@@ -1,5 +1,5 @@
 -- 集群环境 profile / 契约 / 项目绑定
--- 依赖 public.admin_project(project_id) 已存在
+-- 依赖 work.workspace(workspace_id) 已存在（sql/work.sql）
 BEGIN;
 
 CREATE SCHEMA IF NOT EXISTS cluster_env;
@@ -138,7 +138,7 @@ COMMENT ON COLUMN cluster_env.contract.conflicts IS 'Prompt vs actual environmen
 -- ---------------------------------------------------------------------------
 CREATE TABLE cluster_env.project_env (
     project_id          varchar(36) PRIMARY KEY
-                        REFERENCES public.admin_project(project_id) ON DELETE CASCADE,
+                        REFERENCES work.workspace(workspace_id) ON DELETE CASCADE,
     profile_id          bigint NOT NULL REFERENCES cluster_env.profile(id) ON DELETE RESTRICT,
     profile_revision    integer NOT NULL CHECK (profile_revision >= 1),
     profile_bundle_hash char(64) NOT NULL,
@@ -173,7 +173,7 @@ COMMENT ON COLUMN cluster_env.project_env.locked IS 'Project-level env lock';
 CREATE TABLE cluster_env.env_event (
     id                  bigserial PRIMARY KEY,
     project_id          varchar(36)
-                        REFERENCES public.admin_project(project_id) ON DELETE SET NULL,
+                        REFERENCES work.workspace(workspace_id) ON DELETE SET NULL,
     profile_id          bigint
                         REFERENCES cluster_env.profile(id) ON DELETE SET NULL,
     from_contract_id    bigint REFERENCES cluster_env.contract(id) ON DELETE SET NULL,
@@ -224,7 +224,7 @@ COMMENT ON COLUMN cluster_env.env_conflict.source IS 'e.g. hive desc, hdfs ls, k
 CREATE TABLE cluster_env.verification_run (
     id              bigserial PRIMARY KEY,
     project_id      varchar(36)
-                    REFERENCES public.admin_project(project_id) ON DELETE SET NULL,
+                    REFERENCES work.workspace(workspace_id) ON DELETE SET NULL,
     contract_id     bigint NOT NULL REFERENCES cluster_env.contract(id) ON DELETE RESTRICT,
     env_version     integer NOT NULL CHECK (env_version >= 1),
     gate            text NOT NULL CHECK (gate IN ('env', 'deploy', 'e2e')),

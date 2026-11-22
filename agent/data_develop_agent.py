@@ -11,11 +11,12 @@ from langchain.chat_models import init_chat_model
 from langchain_core.messages import HumanMessage, AIMessage
 from langchain_mcp_adapters.client import MultiServerMCPClient
 from langgraph.runtime import Runtime
-from langgraph.types import Send
+from langgraph.types import Command, Send
 
 from SPO.main_agent_state_model import AgentDevelopInputState, MainStateContext, CodeVerifyAgentInputState, \
     DevelopGraphErrorState, AllocateErrorInfo, content_text, WorkEndState
 from Tasks.project_registry import admin_id_of, project_registry
+from Tasks.work_threads import dev_thread_id
 from Tools.app_name import validate_app_name
 from Tools.log_settings import LogSetting
 from Tools.data_develop_agent_tools import AGENT_NAME as DEVELOP_AGENT, run_mvn_command
@@ -39,6 +40,13 @@ code_develop_model = init_chat_model(
 )
 data_develop_tools = get_tools(DEVELOP_AGENT)
 logger = LogSetting.create(__name__)
+_dev_checkpointer: Any = None
+
+
+def set_dev_checkpointer(checkpointer: Any) -> None:
+    global _dev_checkpointer
+    _dev_checkpointer = checkpointer
+
 
 with open(Path(__file__).parent / "prompt" / "data_develop_agent.md", "r", encoding="utf-8") as f:
     _code_develop_system_prompt = f.read()
@@ -58,9 +66,37 @@ def _has_java_code(app_path: Path) -> bool:
         return False
 
 
+def _last_ai_text(messages: list[Any]) -> str:
+    for message in reversed(messages or []):
+        if isinstance(message, AIMessage):
+            text = content_text(message.content)
+            if text.strip():
+                return text
+    return ""
+
+
+def _build_code_develop_agent(maven_tools: list[Any], checkpointer: Any = None):
+    return create_agent(
+        model=code_develop_model,
+        tools=[*maven_tools, *data_develop_tools],
+        middleware=cast("AgentMiddleware", [
+            ToolTraceMiddleware("data_develop"),
+            ToolCallHistoryGuard("data_develop"),
+            ProjectResourceGuard("data_develop"),
+        ]),
+        system_prompt=_code_develop_system_prompt,
+        context_schema=cast("ContextT", MainStateContext),
+        state_schema=cast("StateT", CodeDevelopState),
+        checkpointer=checkpointer,
+    )
+
+
 async def big_data_develop_code_agent(
         state: AgentDevelopInputState,
-        runtime: Runtime
+        runtime: Runtime,
+        *,
+        resume: bool = False,
+        resume_answer: Any = None,
 ) -> CodeVerifyAgentInputState | DevelopGraphErrorState | dict[str, Any]:
     task_list = state.get("task_list")
     task_num = state.get("task_num")
@@ -68,6 +104,11 @@ async def big_data_develop_code_agent(
 
     thread_id = runtime.context.thread_id
     user_id = runtime.context.user_id
+    task_id = str(state.get("task_id") or "")
+    run_id = str(state.get("run_id") or "")
+    persist = bool(_dev_checkpointer is not None and task_id and run_id)
+    checkpoint_thread = (dev_thread_id(task_id, run_id)
+                         if persist else thread_id)
 
     if task_num == 0:
         return DevelopGraphErrorState(
@@ -145,27 +186,24 @@ async def big_data_develop_code_agent(
             original_task_list=task_list,
         )
     # 该Agent 专门写java代码
-    code_develop_agent = create_agent(
-        model=code_develop_model,
-        tools=[*maven_tool, *data_develop_tools],
-        middleware=cast("AgentMiddleware", [
-            ToolTraceMiddleware("data_develop"),
-            ToolCallHistoryGuard("data_develop"),
-            ProjectResourceGuard("data_develop"),
-        ]),
-        system_prompt=_code_develop_system_prompt,
-        context_schema=cast("ContextT", MainStateContext),
-        state_schema=cast("StateT", CodeDevelopState),
-    )
+    code_develop_agent = _build_code_develop_agent(
+        maven_tool, _dev_checkpointer if persist else None)
     date = state.get("date") or datetime.now().strftime('%Y-%m-%d')
+    prior_count = 0
+    if persist:
+        try:
+            snapshot = await code_develop_agent.aget_state(
+                {"configurable": {"thread_id": checkpoint_thread}})
+            prior_count = len(((snapshot.values if snapshot else {}) or {})
+                              .get("messages") or [])
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("读取 dev thread 失败：%s: %s",
+                           type(exc).__name__, exc)
 
     result = await code_develop_agent.ainvoke(
-        cast(
-            "InputT",
-            in_state
-        ),
+        Command(resume=resume_answer) if resume else cast("InputT", in_state),
         config={
-            "configurable": {"thread_id": runtime.context.thread_id},
+            "configurable": {"thread_id": checkpoint_thread},
             "tags": ["agent:data_develop"],
             # 并行 Send 工具调用容易留下半批 ToolMessage；图级串行执行
             "max_concurrency": 1,
@@ -180,6 +218,9 @@ async def big_data_develop_code_agent(
             )
         ),
     )
+    if result.get("__interrupt__"):
+        return {"__interrupt__": result["__interrupt__"]}
+    new_messages = (result.get("messages") or [])[prior_count:]
     # 模型有时只回一句“我先初始化…”就结束（没有 tool_call），必须做业务代码后置校验。
     project_dir = result.get("project_name") or in_state["project_name"]
     app_path = ROOT_BASE_DIR_PATH / "tmp_code" / app_type / date / project_dir
@@ -190,8 +231,13 @@ async def big_data_develop_code_agent(
             "项目已经初始化，不要再次调用 initialize_project。请立即调用 write_big_data_app_code "
             "写出完整、可编译的实现，然后调用 verify_big_data_app_code；不要只回复计划。"
         )
+        retry_messages = (
+            [HumanMessage(content=retry_text)] if persist
+            else [*result.get("messages", []),
+                  HumanMessage(content=retry_text)]
+        )
         retry_state = {
-            "messages": [*result.get("messages", []), HumanMessage(content=retry_text)],
+            "messages": retry_messages,
             "project_name": project_dir,
             "is_repair": True,
         }
@@ -200,7 +246,7 @@ async def big_data_develop_code_agent(
         result = await code_develop_agent.ainvoke(
             cast("InputT", retry_state),
             config={
-                "configurable": {"thread_id": runtime.context.thread_id},
+                "configurable": {"thread_id": checkpoint_thread},
                 "tags": ["agent:data_develop"],
                 "max_concurrency": 1,
             },
@@ -210,14 +256,17 @@ async def big_data_develop_code_agent(
                                  app_type=app_type, date=date),
             ),
         )
+        if result.get("__interrupt__"):
+            return {"__interrupt__": result["__interrupt__"]}
+        new_messages = (result.get("messages") or [])[prior_count:]
         project_dir = result.get("project_name") or project_dir
         app_path = ROOT_BASE_DIR_PATH / "tmp_code" / app_type / date / project_dir
         if not _has_java_code(app_path):
             # 报错终止也要把两次开发 run 的消耗记进父图 checkpoint
             ledger = usage_ledger_message(
                 "data_develop",
-                merged_raw_usage_of_messages(result.get("messages", [])),
-                last_response_metadata(result.get("messages", [])),
+                merged_raw_usage_of_messages(new_messages),
+                last_response_metadata(new_messages),
             )
             error = DevelopGraphErrorState(
                 from_="data_develop_agent",
@@ -238,11 +287,11 @@ async def big_data_develop_code_agent(
         )
     # logger.info(f"大数据开发Agent的完整回复为：{result}")
     final_text = ""
-    # 开发 Agent 内部可能跑了很多轮工具调用；整个 run 的用量合并后一次性回传父图
-    usage_metadata = merged_raw_usage_of_messages(result.get("messages", []))
+    # 开发 Agent 内部可能跑了很多轮工具调用；本次调用的用量合并后一次性回传父图
+    usage_metadata = merged_raw_usage_of_messages(new_messages)
     response_metadata = None
     develop_id = None
-    for message in reversed(result.get("messages", [])):
+    for message in reversed(new_messages):
         if isinstance(message, AIMessage):
             text = content_text(message.content)
             if text.strip():
@@ -252,7 +301,8 @@ async def big_data_develop_code_agent(
                 break
     code_verify_in_state = CodeVerifyAgentInputState(
         source='data_develop_agent',
-        source_msg=final_text or content_text(result["messages"][-1].content),
+        source_msg=final_text or content_text(
+            (new_messages or result.get("messages") or [AIMessage(content="")])[-1].content),
         app_type=app_type,
         project_name=project_dir,
         date=date,
@@ -265,6 +315,9 @@ async def big_data_develop_code_agent(
         code_verify_in_state["repair_num"] = repair_num
     if project_id := state.get("project_id"):
         code_verify_in_state["project_id"] = project_id
+    for field in ("task_id", "run_id", "attempt_no"):
+        if state.get(field) is not None:
+            code_verify_in_state[field] = state.get(field)
     if final_text.strip():
         # 把用户可见的最终回复写回父图 messages；Send 的临时输入不受影响
         return {
@@ -275,9 +328,46 @@ async def big_data_develop_code_agent(
     # 没有正文也要记账，否则这次 run 的消耗到了验证 Agent 就看不见了
     ledger = usage_ledger_message(
         "data_develop", usage_metadata,
-        response_metadata or last_response_metadata(result.get("messages", [])),
+        response_metadata or last_response_metadata(new_messages),
     )
     return {**code_verify_in_state, **({"messages": [ledger]} if ledger else {})}
+
+
+async def ask_dev_consult(
+        *, task_id: str, run_id: str, question: str,
+        context: MainStateContext,
+) -> str:
+    """在 dev 原 thread 上追问；checkpointer 自动带出原开发上下文。"""
+    if (_dev_checkpointer is None or not question.strip()
+            or not task_id or not run_id):
+        return ""
+    mcp_servers = (maven_config or {}).get("mcpServers") or {}
+    if not mcp_servers:
+        return ""
+    try:
+        connections = {
+            name: {**cfg, "transport": "stdio"}
+            for name, cfg in mcp_servers.items()
+        }
+        mcp_tools = await MultiServerMCPClient(connections).get_tools()
+        agent = _build_code_develop_agent(mcp_tools, _dev_checkpointer)
+        prompt = f"{question.strip()}\n(只是咨询：不用修改代码、不用初始化项目、不用验证/提交。)"
+        result = await agent.ainvoke(
+            cast("InputT", {"messages": [HumanMessage(content=prompt)]}),
+            config={
+                "configurable": {
+                    "thread_id": dev_thread_id(task_id, run_id),
+                },
+                "tags": ["agent:data_develop_consult"],
+                "max_concurrency": 1,
+            },
+            context=cast("ContextT", context),
+        )
+        return _last_ai_text(result.get("messages") or [])
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("dev consult 失败：%s: %s",
+                       type(exc).__name__, exc)
+        return ""
 
 
 def _submit_registration_error(project_name: str | None, is_submit: bool) -> str:

@@ -14,7 +14,7 @@ from langgraph.prebuilt import ToolRuntime
 from sqlalchemy import select, and_, text
 
 from SPO.cluster_env_model import ProjectResource
-from SPO.postgresql_model import AdminProject
+from SPO.work_model import WorkWorkspace
 from Tasks.project_registry import admin_id_of
 from Tools.db import SessionLocal, HiveSession
 from Tools.log_settings import LogSetting
@@ -75,10 +75,10 @@ def get_project_resources(runtime: ToolRuntime, project_id: str = "") -> str:
         return _json({"error": "缺少 project_id"})
     with SessionLocal() as session:
         project = session.execute(
-            select(AdminProject).where(
+            select(WorkWorkspace).where(
                 and_(
-                    AdminProject.project_id == project_id,
-                    AdminProject.admin_id == admin_id,
+                    WorkWorkspace.workspace_id == project_id,
+                    WorkWorkspace.admin_id == admin_id,
                 )
             )
         ).scalar_one_or_none()

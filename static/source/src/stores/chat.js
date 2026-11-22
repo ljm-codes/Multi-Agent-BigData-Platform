@@ -182,6 +182,10 @@ function makeSession(key) {
     resuming: false,
     interrupt: null,
     paused: false,
+    // 新任务通道的 gate：由 live get_task trace 带出，不写 interrupt/paused
+    taskGate: null,
+    taskGateSuppressUntil: 0,
+    taskGateDismissed: null,
     error: '',
     stale: false,
     projectDir: '',
@@ -676,6 +680,9 @@ export const useChatStore = defineStore('chat', {
       if (record.tool === 'initialize_project' && record.args?.project_name) {
         session.projectName = String(record.args.project_name)
       }
+      if (record.status === 'success') {
+        this.applyTaskGateTrace(session, record)
+      }
       session.lastTool = {
         name: record.tool || '',
         at: record.finished_at || record.started_at || '',
@@ -703,6 +710,100 @@ export const useChatStore = defineStore('chat', {
         if (session.projectName) this.activeTurns[threadId].projectName = session.projectName
         this.scheduleSaveActive()
       }
+    },
+
+    applyTaskGateTrace(session, record) {
+      if (record.agent && record.agent !== 'dis_chat') return
+      let data = null
+      try {
+        data = typeof record.output === 'string' ? JSON.parse(record.output) : record.output
+      } catch {
+        return
+      }
+      if (!data || typeof data !== 'object') return
+      const dismissed = session.taskGateDismissed
+      const isDismissed = (gateId) => Boolean(
+        gateId && dismissed && dismissed.gateId === gateId
+        && Date.now() < Number(dismissed.until || 0)
+      )
+      if (record.tool === 'answer_gate') {
+        if (data.gate_status && data.gate_status !== 'open') {
+          session.taskGate = null
+          session.revision += 1
+        } else if (data.gate_status === 'open' && data.gate_id
+            && Date.now() >= Number(session.taskGateSuppressUntil || 0)
+            && !isDismissed(data.gate_id)) {
+          session.taskGate = {
+            gate_id: data.gate_id,
+            task_id: data.task_id || data.task?.task_id || '',
+            kind: data.kind || 'info',
+            question: data.question || '',
+            payload: data.payload || {},
+            options: data.options || [],
+            payload_note: data.payload_note || '',
+            task_status: data.task?.status || '',
+          }
+          session.revision += 1
+        }
+        return
+      }
+      if (record.tool !== 'get_task') return
+      const gate = data.gate
+      const task = data.task || {}
+      if (!gate?.gate_id || ['completed', 'failed', 'cancelled'].includes(task.status)) return
+      // 系统事件触发的那一轮 router 也会查 get_task；不要因此把面板重新弹开
+      if (Date.now() < Number(session.taskGateSuppressUntil || 0)) return
+      if (isDismissed(gate.gate_id)) return
+      session.taskGate = {
+        gate_id: gate.gate_id,
+        task_id: task.task_id || '',
+        kind: gate.kind || 'info',
+        question: gate.question || '',
+        payload: gate.payload || {},
+        options: gate.options || [],
+        payload_note: gate.payload_note || '',
+        task_status: task.status || '',
+      }
+      session.revision += 1
+    },
+
+    suppressTaskGate(threadId, ms = 15000) {
+      const session = this.ensureSession(threadId)
+      session.taskGateSuppressUntil = Date.now() + Math.max(1000, Number(ms) || 15000)
+    },
+
+    clearTaskGateSuppression(threadId) {
+      const session = this.ensureSession(threadId)
+      session.taskGateSuppressUntil = 0
+    },
+
+    dismissTaskGate(threadId, gateId) {
+      const session = this.ensureSession(threadId)
+      session.taskGateDismissed = {
+        gateId: String(gateId || ''),
+        until: Date.now() + 15000,
+      }
+    },
+
+    setTaskGate(threadId, gate) {
+      const session = this.ensureSession(threadId)
+      session.taskGate = gate || null
+      session.revision += 1
+    },
+
+    appendSystemMessage(threadId, content) {
+      const text = String(content || '').trim()
+      if (!text) return
+      const session = this.ensureSession(threadId)
+      session.messages.push({
+        id: uid(),
+        role: 'assistant',
+        content: text,
+        streaming: false,
+        agent: '',
+        tools: [],
+      })
+      session.revision += 1
     },
 
     setVerification(threadId, record) {

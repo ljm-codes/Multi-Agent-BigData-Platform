@@ -1,0 +1,295 @@
+"""WorkSupervisor 骨架回归（本地 Postgres；测试后清理）。"""
+import asyncio
+import unittest
+import uuid
+from datetime import datetime, timedelta, timezone
+
+from sqlalchemy import delete, select
+
+from SPO.work_model import (
+    WorkGate, WorkLease, WorkNotice, WorkReport, WorkRun, WorkTask, WorkTurn,
+    WorkWorkspace,
+)
+from Tasks.work_supervisor import (
+    WorkSupervisor, next_task_status, run_result_status,
+)
+from Tools.db import AsyncSessionLocal, async_engine
+
+
+class WorkSupervisorTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        # 每个用例是新 loop；先丢掉上个 loop 的 asyncpg 连接
+        await async_engine.dispose()
+        self.workspace_id = str(uuid.uuid4())
+        self.task_id = str(uuid.uuid4())
+        self.run_id = str(uuid.uuid4())
+        self.runner_calls = []
+        self.sup = None
+
+        async with AsyncSessionLocal() as session:
+            session.add(WorkWorkspace(
+                workspace_id=self.workspace_id,
+                admin_id=1,
+                app_type="flink",
+                project_date=None,
+                project_name=None,
+                title="supervisor-test",
+                description="",
+                status="active",
+                verify_status="unknown",
+                summary="",
+                settings={},
+            ))
+            await session.flush()
+            session.add(WorkTask(
+                task_id=self.task_id,
+                workspace_id=self.workspace_id,
+                admin_id=1,
+                title="test",
+                goal="test",
+                constraints="",
+                acceptance="",
+                status="active",
+                status_reason="",
+                headline="",
+                attempt=0,
+                max_attempts=1,
+                priority=0,
+                pin_next=False,
+                source="human",
+                source_ref={},
+                origin_thread_id="supervisor-test",
+            ))
+            await session.commit()
+
+    async def asyncTearDown(self):
+        if self.sup is not None:
+            await self.sup.stop()
+        async with AsyncSessionLocal() as session:
+            await session.execute(delete(WorkNotice).where(WorkNotice.task_id == self.task_id))
+            await session.execute(delete(WorkGate).where(WorkGate.task_id == self.task_id))
+            await session.execute(delete(WorkReport).where(WorkReport.task_id == self.task_id))
+            await session.execute(delete(WorkLease).where(WorkLease.task_id == self.task_id))
+            await session.execute(delete(WorkRun).where(WorkRun.task_id == self.task_id))
+            await session.execute(delete(WorkTurn).where(WorkTurn.task_id == self.task_id))
+            await session.execute(delete(WorkTask).where(WorkTask.task_id == self.task_id))
+            await session.execute(delete(WorkWorkspace).where(
+                WorkWorkspace.workspace_id == self.workspace_id
+            ))
+            await session.commit()
+        # IsolatedAsyncioTestCase 每个用例换 loop；不 dispose 会复用上个 loop 的 asyncpg 连接
+        await async_engine.dispose()
+
+    def _supervisor(self) -> WorkSupervisor:
+        async def runner(payload):
+            self.runner_calls.append(payload)
+            await asyncio.sleep(0.2)
+            return {
+                "status": "succeeded",
+                "reports": [{"kind": "summary", "content_md": "ok"}],
+                "usage": {"tool_calls": 1},
+            }
+
+        return WorkSupervisor(runner=runner)
+
+    async def _task_row(self):
+        async with AsyncSessionLocal() as session:
+            return await session.scalar(
+                select(WorkTask).where(WorkTask.task_id == self.task_id)
+            )
+
+    async def _run_row(self):
+        async with AsyncSessionLocal() as session:
+            return await session.scalar(
+                select(WorkRun).where(WorkRun.task_id == self.task_id)
+                .order_by(WorkRun.attempt_no.desc()).limit(1)
+            )
+
+    async def test_submit_ack_and_complete(self):
+        sup = self._supervisor()
+        self.sup = sup
+        self.assertTrue(await sup.start(recover_on_start=False))
+        ack = await sup.submit_task(self.task_id, wait_started=2.0)
+        self.assertTrue(ack["accepted"], ack)
+        self.assertIn(ack["status"], ("running", "queued"), ack)
+
+        for _ in range(50):
+            task = await self._task_row()
+            if task is not None and task.status in (
+                    "completed", "failed", "cancelled"):
+                break
+            await asyncio.sleep(0.1)
+
+        self.assertTrue(self.runner_calls, "worker runner 未被调用")
+        self.assertEqual(self.runner_calls[0]["pipeline"], ["dev", "verify"])
+
+        task = await self._task_row()
+        run = await self._run_row()
+        self.assertIsNotNone(task)
+        self.assertIsNotNone(run)
+        self.assertEqual(task.status, "completed")
+        self.assertEqual(task.attempt, 1)
+        self.assertEqual(run.status, "ended")
+        self.assertEqual(run.outcome, "succeeded")
+
+        async with AsyncSessionLocal() as session:
+            report = await session.scalar(
+                select(WorkReport).where(WorkReport.task_id == self.task_id)
+            )
+            lease = await session.scalar(
+                select(WorkLease).where(WorkLease.task_id == self.task_id)
+            )
+        self.assertIsNotNone(report)
+        self.assertIsNotNone(lease)
+        self.assertIsNotNone(lease.released_at)
+        await sup.stop()
+
+    async def test_submit_degraded_and_terminal(self):
+        sup = self._supervisor()
+        # 未启动 supervisor 才是 degraded；私图/核心不再依赖 architecture_enabled
+        ack = await sup.submit_task(self.task_id)
+        self.assertFalse(ack["accepted"])
+        self.assertEqual(ack["status"], "degraded")
+
+        async with AsyncSessionLocal() as session:
+            task = await session.scalar(
+                select(WorkTask).where(WorkTask.task_id == self.task_id)
+            )
+            task.status = "completed"
+            await session.commit()
+
+        self.assertTrue(await sup.start(recover_on_start=False))
+        ack = await sup.submit_task(self.task_id)
+        self.assertFalse(ack["accepted"])
+        self.assertEqual(ack["status"], "rejected")
+        await sup.stop()
+
+    async def test_recover_orphan_run(self):
+        now = datetime.now(timezone.utc)
+        async with AsyncSessionLocal() as session:
+            task = await session.scalar(
+                select(WorkTask).where(WorkTask.task_id == self.task_id)
+            )
+            task.status = "running"
+            task.attempt = 1
+            task.current_run_id = self.run_id
+            session.add(WorkRun(
+                run_id=self.run_id,
+                task_id=self.task_id,
+                attempt_no=1,
+                thread_id=f"task:{self.task_id}:run:{self.run_id}",
+                status="running",
+                started_at=now - timedelta(minutes=5),
+                heartbeat_at=now - timedelta(minutes=5),
+                progress={},
+                usage={},
+                env={},
+            ))
+            session.add(WorkLease(
+                lease_key=f"workspace:{self.workspace_id}:writer",
+                owner_run_id=self.run_id,
+                task_id=self.task_id,
+                acquired_at=now - timedelta(minutes=5),
+                heartbeat_at=now - timedelta(minutes=5),
+                expires_at=now - timedelta(minutes=1),
+            ))
+            await session.commit()
+
+        sup = WorkSupervisor()
+        counts = await sup.recover(task_ids=[self.task_id])
+
+        self.assertGreaterEqual(counts["runs_interrupted"], 1, counts)
+        task = await self._task_row()
+        run = await self._run_row()
+        self.assertEqual(task.status, "active")
+        self.assertEqual(run.status, "interrupted")
+
+        async with AsyncSessionLocal() as session:
+            lease = await session.scalar(
+                select(WorkLease).where(WorkLease.task_id == self.task_id)
+            )
+        self.assertIsNotNone(lease.released_at)
+
+    async def test_interrupt_pauses_and_resume(self):
+        calls = []
+
+        async def runner(payload):
+            calls.append(payload)
+            if payload.get("mode") == "resume":
+                return {"status": "succeeded",
+                        "reports": [{"kind": "summary", "content_md": "done"}]}
+            return {"__interrupt__": [{
+                "value": {"gate_kind": "verify_manual", "question": "确认继续？"},
+                "id": "interrupt-1",
+            }]}
+
+        sup = WorkSupervisor(runner=runner)
+        self.sup = sup
+        self.assertTrue(await sup.start(recover_on_start=False))
+        ack = await sup.submit_task(self.task_id, wait_started=2.0)
+        self.assertTrue(ack["accepted"], ack)
+
+        for _ in range(50):
+            task = await self._task_row()
+            if task is not None and task.status == "waiting_human":
+                break
+            await asyncio.sleep(0.1)
+
+        task = await self._task_row()
+        run = await self._run_row()
+        self.assertEqual(task.status, "waiting_human")
+        self.assertEqual(run.status, "paused")
+        async with AsyncSessionLocal() as session:
+            gate = await session.scalar(
+                select(WorkGate).where(
+                    WorkGate.task_id == self.task_id,
+                    WorkGate.status == "open",
+                )
+            )
+            lease = await session.scalar(
+                select(WorkLease).where(WorkLease.task_id == self.task_id)
+            )
+        self.assertIsNotNone(gate)
+        self.assertEqual(gate.kind, "verify_manual")
+        self.assertEqual(gate.payload.get("gate_kind"), "verify_manual")
+        self.assertIsNone(lease.released_at)
+
+        resumed = await sup.resume_run(run.run_id, "yes")
+        self.assertTrue(resumed["accepted"], resumed)
+        for _ in range(50):
+            task = await self._task_row()
+            if task is not None and task.status == "completed":
+                break
+            await asyncio.sleep(0.1)
+
+        task = await self._task_row()
+        run = await self._run_row()
+        self.assertEqual(task.status, "completed")
+        self.assertEqual(run.status, "ended")
+        self.assertEqual(calls[0]["mode"], "attempt")
+        self.assertEqual(calls[1]["mode"], "resume")
+        self.assertEqual(calls[1]["answer"], "yes")
+        async with AsyncSessionLocal() as session:
+            gate = await session.scalar(
+                select(WorkGate).where(WorkGate.task_id == self.task_id)
+            )
+            lease = await session.scalar(
+                select(WorkLease).where(WorkLease.task_id == self.task_id)
+            )
+        self.assertEqual(gate.status, "answered")
+        self.assertIsNotNone(lease.released_at)
+
+    def test_transition_helpers(self):
+        self.assertEqual(next_task_status("succeeded", 1, 3), "completed")
+        self.assertEqual(next_task_status("needs_human", 1, 3), "waiting_human")
+        self.assertEqual(next_task_status("cancelled", 1, 3), "cancelled")
+        self.assertEqual(next_task_status("failed", 1, 3), "active")
+        self.assertEqual(next_task_status("failed", 3, 3), "failed")
+        self.assertEqual(run_result_status("succeeded"), ("ended", "succeeded"))
+        self.assertEqual(run_result_status("needs_human"), ("ended", "needs_human"))
+        self.assertEqual(run_result_status("cancelled"), ("cancelled", "cancelled"))
+        self.assertEqual(run_result_status("failed"), ("failed", "failed"))
+
+
+if __name__ == "__main__":
+    unittest.main()

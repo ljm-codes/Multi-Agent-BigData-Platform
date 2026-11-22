@@ -106,7 +106,7 @@ class ProjectEnv(Base):
 
     project_id: Mapped[str] = mapped_column(
         String(36),
-        ForeignKey("public.admin_project.project_id", ondelete="CASCADE"),
+        ForeignKey("work.workspace.workspace_id", ondelete="CASCADE"),
         primary_key=True,
     )
     profile_id: Mapped[int] = mapped_column(
@@ -143,7 +143,7 @@ class EnvEvent(Base):
     id: Mapped[int] = mapped_column(BIGINT, primary_key=True, autoincrement=True)
     project_id: Mapped[Optional[str]] = mapped_column(
         String(36),
-        ForeignKey("public.admin_project.project_id", ondelete="SET NULL"),
+        ForeignKey("work.workspace.workspace_id", ondelete="SET NULL"),
         nullable=True,
     )
     profile_id: Mapped[Optional[int]] = mapped_column(
@@ -187,7 +187,7 @@ class VerificationRun(Base):
     id: Mapped[int] = mapped_column(BIGINT, primary_key=True, autoincrement=True)
     project_id: Mapped[Optional[str]] = mapped_column(
         String(36),
-        ForeignKey("public.admin_project.project_id", ondelete="SET NULL"),
+        ForeignKey("work.workspace.workspace_id", ondelete="SET NULL"),
         nullable=True,
     )
     contract_id: Mapped[int] = mapped_column(
@@ -251,7 +251,7 @@ class ConfigSnapshot(Base):
     )
     project_id: Mapped[Optional[str]] = mapped_column(
         String(36),
-        ForeignKey("public.admin_project.project_id", ondelete="SET NULL"),
+        ForeignKey("work.workspace.workspace_id", ondelete="SET NULL"),
         nullable=True,
     )
     version: Mapped[int] = mapped_column(INTEGER, nullable=False)
@@ -319,7 +319,7 @@ class ProjectResource(Base):
 
     project_id: Mapped[str] = mapped_column(
         String(36),
-        ForeignKey("public.admin_project.project_id", ondelete="CASCADE"),
+        ForeignKey("work.workspace.workspace_id", ondelete="CASCADE"),
         primary_key=True,
     )
     profile_id: Mapped[Optional[int]] = mapped_column(
@@ -351,7 +351,7 @@ class ConfigDrift(Base):
     scope: Mapped[str] = mapped_column(TEXT, nullable=False)
     project_id: Mapped[Optional[str]] = mapped_column(
         String(36),
-        ForeignKey("public.admin_project.project_id", ondelete="CASCADE"),
+        ForeignKey("work.workspace.workspace_id", ondelete="CASCADE"),
         nullable=True,
     )
     public_config_id: Mapped[Optional[int]] = mapped_column(
