@@ -105,9 +105,11 @@ async def answer_includes_verification(answer: str) -> bool:
 
 def _fallback_summary(
         task: dict[str, Any], dev_report: str, verify_report: str,
-        verification: dict[str, Any],
+        verification: dict[str, Any], analysis_report: str = "",
 ) -> str:
-    lines = [f"# {task.get('title') or '任务总结'}", "", "## 做了什么", dev_report or "未提供开发报告"]
+    implementation = analysis_report or dev_report
+    lines = [f"# {task.get('title') or '任务总结'}", "", "## 做了什么",
+             implementation or "未提供开发/分析报告"]
     lines += ["", "## 验证结果"]
     if verification:
         lines.append(f"- passed={verification.get('passed')!r}, "
@@ -144,14 +146,17 @@ async def summarize_worker_result(
     """summary 节点：把 dev/verify 报告写进 summary agent 的 thread，并产 summary。"""
     task = state.get("task") or {}
     dev_report = _clip(state.get("dev_report"))
+    analysis_report = _clip(state.get("analysis_report"))
     verify_report = _clip(state.get("verify_report") or state.get("desc"))
     verification = state.get("verification") if isinstance(
         state.get("verification"), dict) else {}
+    implementation_label = "分析报告" if analysis_report else "开发报告"
+    implementation = analysis_report or dev_report
     human = (
         f"任务标题：{task.get('title') or ''}\n"
         f"任务目标：{task.get('goal') or ''}\n"
         f"验收标准：{task.get('acceptance') or ''}\n\n"
-        f"开发报告：\n{dev_report or '（无）'}\n\n"
+        f"{implementation_label}：\n{implementation or '（无）'}\n\n"
         f"验证报告：\n{verify_report or '（无）'}\n\n"
         f"验证结论：{json.dumps(verification, ensure_ascii=False, default=str)[:3000]}"
     )
@@ -170,7 +175,10 @@ async def summarize_worker_result(
             logger.warning("summary agent 调用失败，使用兜底摘要：%s: %s",
                            type(exc).__name__, exc)
     if not text:
-        text = _fallback_summary(task, dev_report, verify_report, verification)
+        text = _fallback_summary(
+            task, dev_report, verify_report, verification,
+            analysis_report=analysis_report,
+        )
     covers_verify = (await answer_includes_verification(text)
                      if (verify_report or verification) else False)
     return {

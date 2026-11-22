@@ -31,7 +31,7 @@
 | 6  | 起 worker 私有图（pipeline）            | —                                                                                           | WS run 进度 |
 | 7  | 工具/模型步骤更新心跳/进度                    | `work.run.heartbeat_at/progress`                                                            | WS        |
 | 8  | run 结束：写报告/信封，按状态机迁移              | `work.report`、`work.run`、`work.task`                                                        | WS        |
-| 9  | 专家生成 digest；写 notice              | `work.digest`、`work.notice`                                                                 | WS 未读     |
+| 9  | Supervisor 从 summary 投影 digest；写 notice | `work.digest`、`work.notice`                                                                 | WS 未读     |
 | 10 | 下一次 router 请求注入 notice            | —                                                                                           | SSE/WS    |
 
 ### 1.2 checker 提议
@@ -71,7 +71,7 @@ app_id → YARN app_name → code.app_file_idx(app_type, app_name) → project_i
 
 1. `RunManager` 收尾：写 `work.report`，从工具痕迹/运行结果生成信封。
 2. 按 B 的状态机迁移 `work.run`、`work.task`。
-3. 专家读本任务全量报告 → 新 `work.digest`（版本 +1）。
+3. Supervisor 把刚落库的 summary 报告投影为 `work.digest`（版本 +1）；不调用专家模型。
 4. `NoticeService` 写 `work.notice(admin_id, kind=completed/failed)`，WS 推任务板。
 5. 下一次 router 请求：中间件按当前 `admin_id` 取 pending notice，注入尾部；标 `presented`。可再按当前 thread
    的 turn 过滤减负，但 `event_thread_id` 不是路由依据。

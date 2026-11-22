@@ -7,8 +7,8 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import delete, select
 
 from SPO.work_model import (
-    WorkGate, WorkLease, WorkNotice, WorkReport, WorkRun, WorkTask, WorkTurn,
-    WorkWorkspace,
+    WorkDigest, WorkGate, WorkLease, WorkNotice, WorkReport, WorkRun, WorkTask,
+    WorkTurn, WorkWorkspace,
 )
 from Tasks.work_supervisor import (
     WorkSupervisor, next_task_status, run_result_status,
@@ -69,6 +69,7 @@ class WorkSupervisorTest(unittest.IsolatedAsyncioTestCase):
             await session.execute(delete(WorkNotice).where(WorkNotice.task_id == self.task_id))
             await session.execute(delete(WorkGate).where(WorkGate.task_id == self.task_id))
             await session.execute(delete(WorkReport).where(WorkReport.task_id == self.task_id))
+            await session.execute(delete(WorkDigest).where(WorkDigest.task_id == self.task_id))
             await session.execute(delete(WorkLease).where(WorkLease.task_id == self.task_id))
             await session.execute(delete(WorkRun).where(WorkRun.task_id == self.task_id))
             await session.execute(delete(WorkTurn).where(WorkTurn.task_id == self.task_id))
@@ -122,6 +123,16 @@ class WorkSupervisorTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(self.runner_calls, "worker runner 未被调用")
         self.assertEqual(self.runner_calls[0]["pipeline"], ["dev", "verify"])
+        async with AsyncSessionLocal() as session:
+            digest = await session.scalar(select(WorkDigest).where(
+                WorkDigest.task_id == self.task_id))
+            report = await session.scalar(select(WorkReport).where(
+                WorkReport.task_id == self.task_id,
+                WorkReport.kind == "summary"))
+        self.assertIsNotNone(digest)
+        self.assertEqual(digest.version, 1)
+        self.assertEqual(digest.input_reports, [report.report_id])
+        self.assertEqual(digest.content_md, "ok")
 
         task = await self._task_row()
         run = await self._run_row()
@@ -278,6 +289,80 @@ class WorkSupervisorTest(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(gate.status, "answered")
         self.assertIsNotNone(lease.released_at)
+
+    async def test_spark_run_pipeline(self):
+        async with AsyncSessionLocal() as session:
+            workspace = await session.scalar(select(WorkWorkspace).where(
+                WorkWorkspace.workspace_id == self.workspace_id))
+            workspace.app_type = "spark"
+            workspace.project_date = "2030-01-01"
+            workspace.project_name = "spark-pipeline-test"
+            await session.commit()
+        sup = self._supervisor()
+        self.sup = sup
+        self.assertTrue(await sup.start(recover_on_start=False))
+        ack = await sup.submit_task(self.task_id, wait_started=2.0)
+        self.assertTrue(ack["accepted"], ack)
+        for _ in range(50):
+            task = await self._task_row()
+            if task is not None and task.status in (
+                    "completed", "failed", "cancelled"):
+                break
+            await asyncio.sleep(0.1)
+        self.assertTrue(self.runner_calls, "worker runner 未被调用")
+        self.assertEqual(self.runner_calls[0]["pipeline"],
+                         ["analysis", "verify"])
+
+    async def test_digest_projection_versions_and_no_summary(self):
+        async def _make_run(attempt_no: int) -> str:
+            run_id = str(uuid.uuid4())
+            async with AsyncSessionLocal() as session:
+                session.add(WorkRun(
+                    run_id=run_id, task_id=self.task_id,
+                    attempt_no=attempt_no, thread_id=f"digest-{run_id}",
+                    status="running",
+                ))
+                await session.commit()
+            return run_id
+
+        claim_base = {
+            "task": {"task_id": self.task_id, "admin_id": 1, "max_attempts": 3},
+        }
+        for attempt in (1, 2):
+            run_id = await _make_run(attempt)
+            await WorkSupervisor._finalize(
+                {**claim_base, "run": {"run_id": run_id, "attempt_no": attempt}},
+                {
+                    "status": "succeeded",
+                    "headline": f"headline-{attempt}",
+                    "reports": [
+                        {"kind": "dev", "content_md": f"dev-{attempt}"},
+                        {"kind": "summary", "content_md": f"summary-{attempt}"},
+                    ],
+                },
+            )
+        async with AsyncSessionLocal() as session:
+            digests = (await session.scalars(
+                select(WorkDigest).where(WorkDigest.task_id == self.task_id)
+                .order_by(WorkDigest.version)
+            )).all()
+        self.assertEqual([row.version for row in digests], [1, 2])
+        self.assertEqual(digests[0].content_md, "summary-1")
+        self.assertEqual(digests[0].headline, "headline-1")
+        self.assertEqual(len(digests[0].input_reports), 2)
+
+        run_id = await _make_run(3)
+        await WorkSupervisor._finalize(
+            {**claim_base, "run": {"run_id": run_id, "attempt_no": 3}},
+            {
+                "status": "succeeded",
+                "reports": [{"kind": "verify", "content_md": "verify-only"}],
+            },
+        )
+        async with AsyncSessionLocal() as session:
+            count = len((await session.scalars(
+                select(WorkDigest).where(WorkDigest.task_id == self.task_id))).all())
+        self.assertEqual(count, 2)
 
     def test_transition_helpers(self):
         self.assertEqual(next_task_status("succeeded", 1, 3), "completed")

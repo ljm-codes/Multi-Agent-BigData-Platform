@@ -18,16 +18,21 @@ from langgraph.types import Command, interrupt
 from SPO.main_agent_state_model import (
     CodeVerifyAgentMainState, MainStateContext, content_text,
 )
-from Tasks.work_threads import verify_thread_id
+from Tasks.work_threads import analysis_thread_id, verify_thread_id
 from agent import code_verify_agent
 from agent.data_develop_agent import (
     big_data_develop_code_agent, set_dev_checkpointer,
+)
+from agent.data_analysis_agent import (
+    big_data_analysis_code_agent, check_analysis_project,
+    set_analysis_checkpointer,
 )
 from agent.work_summary_agent import (
     compile_summary_agent, summarize_worker_result, summary_thread_id,
 )
 from Tasks.work_submit_action import submit_existing_project
 from Tools.log_settings import LogSetting
+from load_config.config import ROOT_BASE_DIR_PATH
 
 logger = LogSetting.create(__name__)
 
@@ -39,11 +44,16 @@ class WorkWorkerState(CodeVerifyAgentMainState):
     task: NotRequired[dict[str, Any]]
     run_id: NotRequired[str]
     action: NotRequired[str]
+    pipeline: NotRequired[list[str]]
     submit_ok: NotRequired[bool]
     submit_report: NotRequired[str]
     submit_result: NotRequired[dict[str, Any] | None]
     dev_report: NotRequired[str]
     dev_ok: NotRequired[bool]
+    analysis_report: NotRequired[str]
+    analysis_ok: NotRequired[bool]
+    analysis_error: NotRequired[str]
+    analysis_thread_id: NotRequired[str]
     verify_report: NotRequired[str]
     # CVA 子图输出必须在这里有 channel，否则会被 LangGraph 丢掉
     desc: NotRequired[str]
@@ -134,11 +144,14 @@ def start_node(state: WorkWorkerState) -> dict[str, Any]:
         "run_id": str(payload.get("run_id") or ""),
         "attempt_no": int(task.get("attempt") or 1),
         "action": action,
+        "pipeline": [str(item) for item in (payload.get("pipeline") or [])],
         "is_worker": True,
         "app_type": app_type,
         "date": date,
         "project_name": workspace.get("project_name") or "",
         "project_id": workspace.get("workspace_id") or "",
+        "analysis_thread_id": analysis_thread_id(
+            str(task.get("task_id") or ""), str(payload.get("run_id") or "")),
         "original_task_list": task_list,
         "source": "worker",
         "source_msg": task_list[0],
@@ -150,6 +163,9 @@ def start_node(state: WorkWorkerState) -> dict[str, Any]:
         "is_repair": bool(workspace.get("project_name") and workspace.get("project_date")),
         "dev_ok": False,
         "dev_report": "",
+        "analysis_ok": False,
+        "analysis_report": "",
+        "analysis_error": "",
         "verify_report": "",
         "summary_md": "",
         "summary_headline": "",
@@ -164,11 +180,11 @@ def start_node(state: WorkWorkerState) -> dict[str, Any]:
 
 async def dev_node(state: WorkWorkerState, runtime: Runtime) -> dict[str, Any]:
     if state.get("app_type") == "spark":
-        # Phase 1 先接 Flink dev；Spark analysis 走同一 supervisor，节点在 Phase 4.3 接
+        # 路由错误保护：Spark 必须走 analysis 节点
         return {
             "dev_ok": False,
-            "dev_report": "Spark analysis pipeline 尚未接入（Phase 4.3）",
-            "worker_error": {"reason": "analysis_not_implemented"},
+            "dev_report": "Spark 任务不应进入 dev 节点",
+            "worker_error": {"reason": "invalid_routing"},
         }
     task_list = state.get("original_task_list") or []
     dev_input = {
@@ -234,13 +250,147 @@ async def dev_node(state: WorkWorkerState, runtime: Runtime) -> dict[str, Any]:
     }
 
 
+async def analysis_node(state: WorkWorkerState, runtime: Runtime) -> dict[str, Any]:
+    task_list = state.get("original_task_list") or []
+    analysis_input = {
+        "is_repair": bool(state.get("is_repair", False)
+                          or state.get("analysis_error")
+                          or state.get("worker_repair")),
+        "task_list": task_list,
+        "task_num": len(task_list),
+        "app_type": "spark",
+        "date": state.get("date"),
+        "project_name": state.get("project_name") or None,
+        "project_id": state.get("project_id"),
+        "is_submit": bool(state.get("is_submit", False)),
+        "task_id": state.get("task_id"),
+        "run_id": state.get("run_id"),
+        "attempt_no": state.get("attempt_no"),
+    }
+    if state.get("analysis_error"):
+        analysis_input["error_msg"] = state["analysis_error"]
+    elif state.get("worker_repair"):
+        analysis_input["error_msg"] = (
+            state.get("desc") or "验证未通过，请按验证报告修复")
+    if state.get("human_suggestion"):
+        analysis_input["human_suggestion"] = state["human_suggestion"]
+    if state.get("repair_num"):
+        analysis_input["repair_num"] = state["repair_num"]
+
+    resuming = _is_resuming(state, "analysis")
+    result = await big_data_analysis_code_agent(
+        analysis_input, runtime,
+        resume=resuming,
+        resume_answer=state.get("worker_child_answer"),
+    )
+    if isinstance(result, dict) and result.get("__interrupt__"):
+        return _pending_child("analysis", result)
+    if not isinstance(result, dict):
+        return {
+            "analysis_ok": False,
+            "analysis_report": f"数据分析 Agent 返回了非字典结果：{type(result).__name__}",
+            "analysis_error": "",
+            "worker_error": {"reason": "invalid_analysis_result"},
+            **_clear_child(),
+        }
+    if result.get("goto_") and result.get("from_"):
+        desc = str(result.get("desc") or "分析失败")
+        return {
+            "analysis_ok": False,
+            "analysis_report": desc,
+            "analysis_error": "",
+            "worker_error": {"reason": desc},
+            **_clear_child(),
+        }
+
+    messages = result.get("messages") or []
+    report = str(result.get("source_msg") or _last_ai_text(messages) or "")
+    return {
+        "analysis_ok": True,
+        "analysis_report": report,
+        "analysis_error": "",
+        "worker_error": None,
+        "source": result.get("source") or "data_analysis_agent",
+        "source_msg": report,
+        "project_name": result.get("project_name") or state.get("project_name") or "",
+        "date": result.get("date") or state.get("date"),
+        "original_task_list": result.get("original_task_list") or task_list,
+        "project_id": result.get("project_id") or state.get("project_id"),
+        "is_repair": result.get("is_repair", state.get("is_repair", False)),
+        "is_submit": result.get("is_submit", state.get("is_submit", False)),
+        "repair_num": result.get("repair_num") or state.get("repair_num"),
+        "status": result.get("status") or "preliminary",
+        "worker_repair": False,
+        **_clear_child(),
+    }
+
+
+def analysis_check_node(state: WorkWorkerState) -> dict[str, Any]:
+    project_name = state.get("project_name") or ""
+    date = state.get("date")
+    if not project_name or not date:
+        return {
+            "analysis_ok": False,
+            "worker_error": {"reason": "project_not_initialized"},
+        }
+    app_path = ROOT_BASE_DIR_PATH / "tmp_code" / "spark" / str(date) / str(project_name)
+    try:
+        check = check_analysis_project(
+            app_path, project_name=project_name,
+            is_submit=bool(state.get("is_submit")),
+        )
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "analysis_ok": False,
+            "analysis_report": f"分析项目预检失败：{type(exc).__name__}: {exc}",
+            "worker_error": {"reason": "analysis_check_failed"},
+        }
+    errors = ([check["registration_error"]] if check["registration_error"] else [])
+    errors.extend(check.get("errors") or [])
+    if not errors:
+        return {"analysis_ok": True, "analysis_error": "", "worker_error": None}
+    repair_num = int(state.get("repair_num") or 0) + 1
+    return {
+        "analysis_ok": False,
+        "analysis_error": "\n".join(errors),
+        "is_repair": True,
+        "repair_num": repair_num,
+        "worker_error": {"reason": "analysis_check_failed"},
+    }
+
+
 def route_after_start(state: WorkWorkerState) -> str:
     action = state.get("action") or "run"
     if action in ("verify", "submit"):
         if not state.get("project_name") or not state.get("date"):
             return "code_finish"
         return action
+    app_type = state.get("app_type") or "flink"
+    pipeline = [str(item) for item in (state.get("pipeline") or [])]
+    first = pipeline[0] if pipeline else ""
+    if app_type == "spark":
+        if first and first != "analysis":
+            logger.warning("Spark pipeline 首节点异常：%s，按 app_type 走 analysis", first)
+        return "analysis"
     return "dev"
+
+
+def route_after_analysis(state: WorkWorkerState) -> str:
+    if state.get("worker_child_pending"):
+        return "child_interrupt"
+    if state.get("analysis_ok"):
+        return "analysis_check"
+    if state.get("analysis_error") and int(state.get("repair_num") or 0) <= 4:
+        return "analysis"
+    return "summary"
+
+
+def route_after_analysis_check(state: WorkWorkerState) -> str:
+    if state.get("analysis_ok"):
+        return "verify"
+    if state.get("analysis_error") and int(state.get("repair_num") or 0) <= 4:
+        return "analysis"
+    return "summary"
 
 
 async def verify_node(state: WorkWorkerState, runtime: Runtime) -> dict[str, Any]:
@@ -258,6 +408,7 @@ async def verify_node(state: WorkWorkerState, runtime: Runtime) -> dict[str, Any
     verify_input = {
         "source": state.get("source") or "data_develop_agent",
         "source_msg": (state.get("dev_report")
+                       or state.get("analysis_report")
                        or state.get("source_msg")
                        or state.get("desc") or ""),
         "app_type": state.get("app_type") or "flink",
@@ -315,7 +466,9 @@ def route_after_verify(state: WorkWorkerState) -> str:
         return "child_interrupt"
     if state.get("action") == "verify":
         return "code_finish"
-    return "dev" if state.get("worker_repair") else "summary"
+    if not state.get("worker_repair"):
+        return "summary"
+    return "analysis" if state.get("app_type") == "spark" else "dev"
 
 
 def child_interrupt_node(state: WorkWorkerState) -> dict[str, Any]:
@@ -330,7 +483,7 @@ def child_interrupt_node(state: WorkWorkerState) -> dict[str, Any]:
 
 def route_after_child_interrupt(state: WorkWorkerState) -> str:
     target = str(state.get("worker_child_target") or "")
-    return target if target in ("dev", "verify") else "summary"
+    return target if target in ("dev", "analysis", "verify") else "summary"
 
 
 async def submit_node(state: WorkWorkerState) -> dict[str, Any]:
@@ -391,9 +544,13 @@ def code_finish(state: WorkWorkerState) -> dict[str, Any]:
 
 
 def _verify_status(state: WorkWorkerState) -> str:
-    # verify-only 不走 dev，但验证结论仍以 CVA 为准
-    if state.get("action") != "verify" and not state.get("dev_ok"):
-        return "failed"
+    # verify-only 不走 dev/analysis，但验证结论仍以 CVA 为准
+    if state.get("action") != "verify":
+        if state.get("app_type") == "spark":
+            if not state.get("analysis_ok"):
+                return "failed"
+        elif not state.get("dev_ok"):
+            return "failed"
     verification = state.get("verification")
     if not isinstance(verification, dict):
         return "failed"
@@ -412,13 +569,18 @@ async def summary_node(state: WorkWorkerState, runtime: Runtime) -> dict[str, An
     task = state.get("task") or {}
     thread_id = summary_thread_id(
         str(task.get("task_id") or ""), str(state.get("run_id") or ""))
-    merged = {**state, "verify_report": verify_report}
+    analysis_report = str(state.get("analysis_report") or "")
+    merged = {**state, "verify_report": verify_report,
+              "analysis_report": analysis_report}
     updates = await summarize_worker_result(
         merged, thread_id=thread_id, context=runtime.context)
     status = _verify_status(state)
     reports: list[dict[str, Any]] = []
     if state.get("dev_report"):
         reports.append({"kind": "dev", "content_md": state["dev_report"],
+                        "meta": {"run_id": state.get("run_id")}})
+    if analysis_report:
+        reports.append({"kind": "analysis", "content_md": analysis_report,
                         "meta": {"run_id": state.get("run_id")}})
     if verify_report:
         reports.append({"kind": "verify", "content_md": verify_report,
@@ -430,6 +592,7 @@ async def summary_node(state: WorkWorkerState, runtime: Runtime) -> dict[str, An
     return {
         **updates,
         "verify_report": verify_report,
+        "analysis_report": analysis_report,
         "summary_thread_id": thread_id,
         "worker_status": status,
         "worker_reports": reports,
@@ -443,6 +606,8 @@ worker_builder = StateGraph(
 )
 worker_builder.add_node("start", cast("StateNode", start_node))
 worker_builder.add_node("dev", cast("StateNode", dev_node))
+worker_builder.add_node("analysis", cast("StateNode", analysis_node))
+worker_builder.add_node("analysis_check", cast("StateNode", analysis_check_node))
 worker_builder.add_node("verify", cast("StateNode", verify_node))
 worker_builder.add_node("child_interrupt", cast("StateNode", child_interrupt_node))
 worker_builder.add_node("submit", cast("StateNode", submit_node))
@@ -452,19 +617,27 @@ worker_builder.add_node("summary", cast("StateNode", summary_node))
 worker_builder.add_edge(START, "start")
 worker_builder.add_conditional_edges(
     "start", route_after_start,
-    {"dev": "dev", "verify": "verify", "submit": "submit",
-     "code_finish": "code_finish"})
+    {"dev": "dev", "analysis": "analysis", "verify": "verify",
+     "submit": "submit", "code_finish": "code_finish"})
 worker_builder.add_conditional_edges(
     "dev", route_after_dev,
     {"verify": "verify", "summary": "summary",
      "child_interrupt": "child_interrupt"})
 worker_builder.add_conditional_edges(
+    "analysis", route_after_analysis,
+    {"analysis_check": "analysis_check", "analysis": "analysis",
+     "summary": "summary", "child_interrupt": "child_interrupt"})
+worker_builder.add_conditional_edges(
+    "analysis_check", route_after_analysis_check,
+    {"verify": "verify", "analysis": "analysis", "summary": "summary"})
+worker_builder.add_conditional_edges(
     "verify", route_after_verify,
-    {"dev": "dev", "summary": "summary", "code_finish": "code_finish",
-     "child_interrupt": "child_interrupt"})
+    {"dev": "dev", "analysis": "analysis", "summary": "summary",
+     "code_finish": "code_finish", "child_interrupt": "child_interrupt"})
 worker_builder.add_conditional_edges(
     "child_interrupt", route_after_child_interrupt,
-    {"dev": "dev", "verify": "verify", "summary": "summary"})
+    {"dev": "dev", "analysis": "analysis", "verify": "verify",
+     "summary": "summary"})
 worker_builder.add_edge("submit", "code_finish")
 worker_builder.add_edge("code_finish", END)
 worker_builder.add_edge("summary", END)
@@ -477,6 +650,7 @@ def compile_worker_graph(checkpointer=None):
     global work_worker_graph
     compile_summary_agent(checkpointer=checkpointer)
     set_dev_checkpointer(checkpointer)
+    set_analysis_checkpointer(checkpointer)
     code_verify_agent.compile_work_verify_agent(checkpointer=checkpointer)
     work_worker_graph = worker_builder.compile(checkpointer=checkpointer)
     return work_worker_graph

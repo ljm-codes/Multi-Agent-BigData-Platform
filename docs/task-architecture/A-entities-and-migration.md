@@ -254,6 +254,8 @@ alter table work.report
     add column if not exists read_ms int;
 
 -- ============ 摘要 ============
+-- 2026-11-22 修订：digest 仅由 Supervisor 在 summary 落库后写投影；
+-- 不新增专家 Agent、不做报告变更重建。version/input_reports 只记录投影。
 create table if not exists work.digest
 (
     id bigserial primary key,

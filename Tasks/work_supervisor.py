@@ -14,7 +14,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable
 
-from sqlalchemy import delete, select, and_
+from sqlalchemy import delete, select, and_, func
 from sqlalchemy.exc import IntegrityError
 
 from SPO.main_agent_state_model import MainStateContext
@@ -48,6 +48,18 @@ _RETRYABLE = {"failed"}
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _digest_headline(content_md: str, fallback: str = "") -> str:
+    """digest 一行头：优先信封 headline，其次 summary 第一行非空文本。"""
+    text = str(fallback or "").strip()
+    if text:
+        return text[:200]
+    for line in str(content_md or "").splitlines():
+        line = line.strip().lstrip("#>-*• ").strip()
+        if line:
+            return line[:200]
+    return ""
 
 
 def _cfg(name: str, default: Any) -> Any:
@@ -927,7 +939,7 @@ class WorkSupervisor:
             self, task_id: str, admin_id: int, question: str = "",
             target: str = "auto",
     ) -> dict[str, Any]:
-        """router 的 ask_task：summary 优先；细节可指定 dev/verify 报告。"""
+        """router 的 ask_task：summary 优先；细节可指定 dev/analysis/verify 报告。"""
         detail = await self.get_task(task_id, admin_id)
         if detail is None:
             return {"ok": False, "reason": "task_not_found", "task_id": task_id}
@@ -938,8 +950,9 @@ class WorkSupervisor:
         source = "summary_report"
         run = detail.get("run") or {}
 
-        target = target if target in ("auto", "summary", "dev", "verify") else "auto"
-        if target in ("dev", "verify"):
+        target = (target if target in ("auto", "summary", "dev", "analysis", "verify")
+                  else "auto")
+        if target in ("dev", "analysis", "verify"):
             try:
                 async with AsyncSessionLocal() as session:
                     report = await session.scalar(
@@ -971,6 +984,24 @@ class WorkSupervisor:
                 if consult:
                     answer = consult
                     source = "dev_consult"
+            if (target == "analysis" and question.strip()
+                    and run.get("run_id")
+                    and run.get("status") not in ("running", "paused")):
+                from agent.data_analysis_agent import ask_analysis_consult
+                consult = await ask_analysis_consult(
+                    task_id=task_id,
+                    run_id=str(run["run_id"]),
+                    question=question,
+                    context=MainStateContext(
+                        thread_id=str(run.get("thread_id") or ""),
+                        user_id=str(admin_id),
+                        app_type="spark",
+                        date=workspace.get("project_date"),
+                    ),
+                )
+                if consult:
+                    answer = consult
+                    source = "analysis_consult"
             if (target == "verify" and question.strip()
                     and run.get("run_id")
                     and run.get("status") not in ("running", "paused")):
@@ -1967,7 +1998,7 @@ class WorkSupervisor:
                     f"失败：{reason}",
                 ]
                 for report in reports:
-                    if report.kind in ("dev", "verify"):
+                    if report.kind in ("dev", "analysis", "verify"):
                         text = str(report.content_md or "").strip()
                         if text:
                             lines.append(f"{report.kind} 报告摘要：{text[:800]}")
@@ -2034,6 +2065,7 @@ class WorkSupervisor:
                         )
                         await write_back_task(session, task)
 
+                    persisted: list[dict[str, str]] = []
                     for report in envelope.get("reports") or []:
                         if not isinstance(report, dict):
                             continue
@@ -2043,15 +2075,55 @@ class WorkSupervisor:
                         )
                         if exists is not None:
                             continue
+                        kind = str(report.get("kind") or "summary")
+                        content_md = str(report.get("content_md") or "")
                         session.add(WorkReport(
                             report_id=report_id,
                             task_id=task_id,
                             run_id=run_id,
-                            kind=str(report.get("kind") or "summary"),
-                            content_md=str(report.get("content_md") or ""),
+                            kind=kind,
+                            content_md=content_md,
                             meta=report.get("meta") or {},
                             created_at=now,
                         ))
+                        persisted.append({
+                            "report_id": report_id,
+                            "kind": kind,
+                            "content_md": content_md,
+                        })
+                    summary_report = next(
+                        (item for item in persisted if item["kind"] == "summary"),
+                        None,
+                    )
+                    if summary_report is not None:
+                        # digest 只是 summary 的任务级投影；投影失败不能影响 run/report 收尾。
+                        digest = None
+                        try:
+                            async with session.begin_nested():
+                                latest = await session.scalar(
+                                    select(func.max(WorkDigest.version)).where(
+                                        WorkDigest.task_id == task_id)
+                                )
+                                digest = WorkDigest(
+                                    task_id=task_id,
+                                    version=int(latest or 0) + 1,
+                                    input_reports=[item["report_id"] for item in persisted],
+                                    headline=_digest_headline(
+                                        summary_report["content_md"],
+                                        str(envelope.get("headline") or ""),
+                                    ),
+                                    content_md=summary_report["content_md"],
+                                    created_at=now,
+                                )
+                                session.add(digest)
+                        except Exception as exc:  # noqa: BLE001
+                            if digest is not None:
+                                try:
+                                    session.expunge(digest)
+                                except Exception:  # noqa: BLE001
+                                    pass
+                            logger.warning("写 digest 投影失败：%s: %s",
+                                           type(exc).__name__, exc)
             ok = True
         except Exception as exc:  # noqa: BLE001
             logger.error("写 run/task 收尾失败：%s: %s", type(exc).__name__, exc)

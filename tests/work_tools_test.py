@@ -9,8 +9,8 @@ from langchain_core.messages import HumanMessage
 from sqlalchemy import delete, select
 
 from SPO.work_model import (
-    WorkGate, WorkLease, WorkNotice, WorkReport, WorkRun, WorkTask, WorkTurn,
-    WorkWorkspace,
+    WorkDigest, WorkGate, WorkLease, WorkNotice, WorkReport, WorkRun, WorkTask,
+    WorkTurn, WorkWorkspace,
 )
 from Tasks.work_supervisor import WorkSupervisor
 from Tools.db import AsyncSessionLocal, async_engine
@@ -54,6 +54,8 @@ class WorkToolsTest(unittest.IsolatedAsyncioTestCase):
             if task_ids:
                 await session.execute(delete(WorkNotice).where(
                     WorkNotice.task_id.in_(task_ids)))
+                await session.execute(delete(WorkDigest).where(
+                    WorkDigest.task_id.in_(task_ids)))
                 await session.execute(delete(WorkGate).where(
                     WorkGate.task_id.in_(task_ids)))
                 await session.execute(delete(WorkReport).where(
@@ -108,6 +110,8 @@ class WorkToolsTest(unittest.IsolatedAsyncioTestCase):
                 report = await session.scalar(
                     select(WorkReport).where(WorkReport.task_id == task_id,
                                              WorkReport.kind == "summary"))
+                digest = await session.scalar(
+                    select(WorkDigest).where(WorkDigest.task_id == task_id))
             self.assertEqual(task.status, "completed")
             self.assertEqual(task.goal, "写一个 Flink 作业")
             self.assertEqual(task.acceptance, "能跑通")
@@ -115,6 +119,11 @@ class WorkToolsTest(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(turn)
             self.assertEqual((turn.meta or {}).get("text"), "写一个 Flink 作业")
             self.assertIsNotNone(report)
+            self.assertIsNotNone(digest)
+            self.assertEqual(digest.version, 1)
+            self.assertEqual(digest.input_reports, [report.report_id])
+            self.assertEqual(digest.content_md, "summary ok")
+            self.assertEqual(digest.headline, "测试任务完成")
             self.assertEqual(self.runner_calls[0]["task"]["task_id"], task_id)
 
             # 同一条 human message 再提交：返回同一个 task，不新建
@@ -143,6 +152,37 @@ class WorkToolsTest(unittest.IsolatedAsyncioTestCase):
                     self.runtime, task_id=task_id))
             self.assertTrue(asked.get("ok"))
             self.assertIn("summary ok", asked.get("answer") or "")
+
+    async def test_spark_task_is_accepted_and_uses_analysis_pipeline(self):
+        import json
+        with patch("Tools.work_tools.architecture_enabled", return_value=True), \
+                patch("Tools.work_tools.work_supervisor", self.sup):
+            ack = json.loads(await submit_task.coroutine(
+                self.runtime,
+                task_title="Spark 分析任务",
+                task_goal="分析一份数据",
+                app_type="spark",
+                workspace_title="Spark 工作区",
+            ))
+            self.assertTrue(ack.get("ok"), ack)
+            task_id = ack["task_id"]
+            for _ in range(50):
+                async with AsyncSessionLocal() as session:
+                    task = await session.scalar(
+                        select(WorkTask).where(WorkTask.task_id == task_id))
+                if task is not None and task.status in (
+                        "completed", "failed", "cancelled"):
+                    break
+                await asyncio.sleep(0.1)
+            async with AsyncSessionLocal() as session:
+                task = await session.scalar(
+                    select(WorkTask).where(WorkTask.task_id == task_id))
+                workspace = await session.scalar(select(WorkWorkspace).where(
+                    WorkWorkspace.workspace_id == task.workspace_id))
+            self.assertEqual(task.status, "completed")
+            self.assertEqual(workspace.app_type, "spark")
+            self.assertEqual(self.runner_calls[0]["pipeline"],
+                             ["analysis", "verify"])
 
     async def test_answer_gate_is_read_only_and_system_event_submit_blocked(self):
         import json

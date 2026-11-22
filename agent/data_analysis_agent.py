@@ -12,13 +12,14 @@ from uuid import uuid4
 
 from langchain.agents import create_agent, AgentState
 from langchain.chat_models import init_chat_model
-from langchain_core.messages import HumanMessage, AIMessage
+from langchain_core.messages import HumanMessage, AIMessage, SystemMessage
 from langgraph.runtime import Runtime
-from langgraph.types import Send
+from langgraph.types import Command, Send
 
 from SPO.main_agent_state_model import AgentDevelopInputState, MainStateContext, CodeVerifyAgentInputState, \
     DevelopGraphErrorState, WorkEndState, content_text
 from Tasks.project_registry import admin_id_of, project_registry
+from Tasks.work_threads import analysis_thread_id
 from Tools.app_name import validate_app_name
 from Tools.log_settings import LogSetting
 from Tools.data_analysis_agent_tools import AGENT_NAME as ANALYSIS_AGENT, analysis_business_files
@@ -39,6 +40,12 @@ data_analysis_model = init_chat_model(
 )
 data_analysis_tools = get_tools(ANALYSIS_AGENT)
 logger = LogSetting.create(__name__)
+_analysis_checkpointer: Any = None
+
+
+def set_analysis_checkpointer(checkpointer: Any) -> None:
+    global _analysis_checkpointer
+    _analysis_checkpointer = checkpointer
 
 with open(Path(__file__).parent / "prompt" / "data_analysis_agent.md", "r", encoding="utf-8") as f:
     _analysis_system_prompt = f.read()
@@ -59,15 +66,48 @@ def _has_python_code(app_path: Path) -> bool:
         return False
 
 
+def _last_ai_text(messages: list[Any]) -> str:
+    for message in reversed(messages or []):
+        if isinstance(message, AIMessage):
+            text = content_text(message.content)
+            if text.strip():
+                return text
+    return ""
+
+
+def _build_analysis_agent(checkpointer: Any = None):
+    return create_agent(
+        model=data_analysis_model,
+        tools=data_analysis_tools,
+        middleware=cast("AgentMiddleware", [
+            ToolTraceMiddleware("data_analysis"),
+            ToolCallHistoryGuard("data_analysis"),
+            ProjectResourceGuard("data_analysis"),
+        ]),
+        system_prompt=_analysis_system_prompt,
+        context_schema=cast("ContextT", MainStateContext),
+        state_schema=cast("StateT", CodeAnalysisState),
+        checkpointer=checkpointer,
+    )
+
+
 async def big_data_analysis_code_agent(
         state: AgentDevelopInputState,
-        runtime: Runtime
+        runtime: Runtime,
+        *,
+        resume: bool = False,
+        resume_answer: Any = None,
 ) -> DevelopGraphErrorState | dict[str, Any] | CodeVerifyAgentInputState:
     task_list = state.get("task_list") or []
     task_num = state.get("task_num")
 
     thread_id = runtime.context.thread_id
     user_id = runtime.context.user_id
+    task_id = str(state.get("task_id") or "")
+    run_id = str(state.get("run_id") or "")
+    persist = bool(_analysis_checkpointer is not None and task_id and run_id)
+    checkpoint_thread = (analysis_thread_id(task_id, run_id)
+                         if persist else thread_id)
 
     if task_num == 0:
         return DevelopGraphErrorState(
@@ -120,27 +160,24 @@ async def big_data_analysis_code_agent(
         )
     if repair_num:
         in_state["repair_num"] = repair_num
-    code_analysis_agent = create_agent(
-        model=data_analysis_model,
-        tools=data_analysis_tools,
-        middleware=cast("AgentMiddleware", [
-            ToolTraceMiddleware("data_analysis"),
-            ToolCallHistoryGuard("data_analysis"),
-            ProjectResourceGuard("data_analysis"),
-        ]),
-        system_prompt=_analysis_system_prompt,
-        context_schema=cast("ContextT", MainStateContext),
-        state_schema=cast("StateT", CodeAnalysisState),
-    )
+    code_analysis_agent = _build_analysis_agent(
+        _analysis_checkpointer if persist else None)
     date = state.get("date") or datetime.now().strftime('%Y-%m-%d')
+    prior_count = 0
+    if persist:
+        try:
+            snapshot = await code_analysis_agent.aget_state(
+                {"configurable": {"thread_id": checkpoint_thread}})
+            prior_count = len(((snapshot.values if snapshot else {}) or {})
+                              .get("messages") or [])
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("读取 analysis thread 失败：%s: %s",
+                           type(exc).__name__, exc)
 
     result = await code_analysis_agent.ainvoke(
-        cast(
-            "InputT",
-            in_state
-        ),
+        Command(resume=resume_answer) if resume else cast("InputT", in_state),
         config={
-            "configurable": {"thread_id": runtime.context.thread_id},
+            "configurable": {"thread_id": checkpoint_thread},
             "tags": ["agent:data_analysis"],
             "max_concurrency": 1,
         },
@@ -154,6 +191,9 @@ async def big_data_analysis_code_agent(
             )
         ),
     )
+    if result.get("__interrupt__"):
+        return {"__interrupt__": result["__interrupt__"]}
+    new_messages = (result.get("messages") or [])[prior_count:]
     # 模型有时只回一句“我先初始化…”就结束（没有 tool_call），必须做业务代码后置校验。
     project_dir = result.get("project_name") or in_state["project_name"]
     app_path = ROOT_BASE_DIR_PATH / "tmp_code" / "spark" / date / project_dir
@@ -164,8 +204,12 @@ async def big_data_analysis_code_agent(
             "项目已经初始化，不要再次调用 initialize_project。请立即调用 write_analysis_app_code "
             "写出完整实现，然后调用 verify_analysis_app_code；不要只回复计划。"
         )
+        retry_messages = (
+            [HumanMessage(content=retry_text)] if persist
+            else [*result.get("messages", []), HumanMessage(content=retry_text)]
+        )
         retry_state = {
-            "messages": [*result.get("messages", []), HumanMessage(content=retry_text)],
+            "messages": retry_messages,
             "project_name": project_dir,
             "is_repair": True,
         }
@@ -174,7 +218,7 @@ async def big_data_analysis_code_agent(
         result = await code_analysis_agent.ainvoke(
             cast("InputT", retry_state),
             config={
-                "configurable": {"thread_id": runtime.context.thread_id},
+                "configurable": {"thread_id": checkpoint_thread},
                 "tags": ["agent:data_analysis"],
                 "max_concurrency": 1,
             },
@@ -184,14 +228,17 @@ async def big_data_analysis_code_agent(
                                  app_type="spark", date=date),
             ),
         )
+        if result.get("__interrupt__"):
+            return {"__interrupt__": result["__interrupt__"]}
+        new_messages = (result.get("messages") or [])[prior_count:]
         project_dir = result.get("project_name") or project_dir
         app_path = ROOT_BASE_DIR_PATH / "tmp_code" / "spark" / date / project_dir
         if not _has_python_code(app_path):
             # 报错终止也要把两次分析 run 的消耗记进父图 checkpoint
             ledger = usage_ledger_message(
                 "data_analysis",
-                merged_raw_usage_of_messages(result.get("messages", [])),
-                last_response_metadata(result.get("messages", [])),
+                merged_raw_usage_of_messages(new_messages),
+                last_response_metadata(new_messages),
             )
             error = DevelopGraphErrorState(
                 from_="data_analysis_agent",
@@ -212,11 +259,11 @@ async def big_data_analysis_code_agent(
         )
     # logger.info(f"数据分析Agent的完整回复为：{result}")
     final_text = ""
-    # 分析 Agent 内部可能跑了很多轮工具调用；整个 run 的用量合并后一次性回传父图
-    usage_metadata = merged_raw_usage_of_messages(result.get("messages", []))
+    # 分析 Agent 内部可能跑了很多轮工具调用；本次调用的用量合并后一次性回传父图
+    usage_metadata = merged_raw_usage_of_messages(new_messages)
     response_metadata = None
     analysis_id = None
-    for message in reversed(result.get("messages", [])):
+    for message in reversed(new_messages):
         if isinstance(message, AIMessage):
             text = content_text(message.content)
             if text.strip():
@@ -226,7 +273,8 @@ async def big_data_analysis_code_agent(
                 break
     code_verify_in_state = CodeVerifyAgentInputState(
         source='data_analysis_agent',
-        source_msg=final_text or content_text(result["messages"][-1].content),
+        source_msg=final_text or content_text(
+            (new_messages or result.get("messages") or [AIMessage(content="")])[-1].content),
         app_type="spark",
         project_name=project_dir,
         date=date,
@@ -239,6 +287,12 @@ async def big_data_analysis_code_agent(
         code_verify_in_state["repair_num"] = repair_num
     if project_id := state.get("project_id"):
         code_verify_in_state["project_id"] = project_id
+    for field in ("task_id", "run_id", "attempt_no"):
+        if state.get(field) is not None:
+            code_verify_in_state[field] = state.get(field)
+    if persist or state.get("is_worker"):
+        code_verify_in_state["is_worker"] = True
+        code_verify_in_state["status"] = "preliminary"
     if final_text.strip():
         # 把用户可见的最终回复写回父图 messages；Send 的临时输入不受影响
         return {
@@ -250,9 +304,44 @@ async def big_data_analysis_code_agent(
     # 没有正文也要记账，否则这次 run 的消耗到了验证 Agent 就看不见了
     ledger = usage_ledger_message(
         "data_analysis", usage_metadata,
-        response_metadata or last_response_metadata(result.get("messages", [])),
+        response_metadata or last_response_metadata(new_messages),
     )
     return {**code_verify_in_state, **({"messages": [ledger]} if ledger else {})}
+
+
+async def ask_analysis_consult(
+        *, task_id: str, run_id: str, question: str,
+        context: MainStateContext,
+) -> str:
+    """在 analysis 原 thread 上只读追问；不调工具、不写状态、不新增 interrupt。"""
+    if (_analysis_checkpointer is None or not question.strip()
+            or not task_id or not run_id):
+        return ""
+    try:
+        agent = _build_analysis_agent(_analysis_checkpointer)
+        snapshot = await agent.aget_state(
+            {"configurable": {"thread_id": analysis_thread_id(task_id, run_id)}})
+        history = ((snapshot.values if snapshot else {}) or {}).get("messages") or []
+        if not history:
+            return ""
+        result = await data_analysis_model.ainvoke(
+            [
+                SystemMessage(content=_analysis_system_prompt),
+                *history,
+                HumanMessage(content=(
+                    f"{question.strip()}\n"
+                    "(只是咨询：不要修改代码、不要初始化项目、不要验证/提交。)")),
+            ],
+            config={
+                "tags": ["agent:data_analysis_consult"],
+                "max_concurrency": 1,
+            },
+        )
+        return content_text(result.content).strip()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("analysis consult 失败：%s: %s",
+                       type(exc).__name__, exc)
+        return ""
 
 
 def _submit_registration_error(project_name: str | None, is_submit: bool) -> str:
@@ -272,6 +361,38 @@ def _submit_registration_error(project_name: str | None, is_submit: bool) -> str
         return ("没有找到提交注册信息（register_submit_command 未调用或失败）；"
                 "提交任务必须先注册合法的 app_name")
     return ""
+
+
+def check_analysis_project(
+        app_path: Path, *, project_name: str | None, is_submit: bool,
+) -> dict[str, Any]:
+    """worker/旧图共用：提交登记 + src/main/python 下 .py 编译检查。"""
+    registration_error = _submit_registration_error(project_name, is_submit)
+    py_files, _ = analysis_business_files(app_path)
+    errors: list[str] = []
+    if not py_files:
+        errors.append(f"项目 {app_path} 下没有找到任何业务 Python 代码（src/main/python）")
+    for f in py_files:
+        if len(errors) >= 20:
+            errors.append("……错误过多，只列出前 20 条")
+            break
+        try:
+            with tokenize.open(f) as fh:
+                source = fh.read()
+            # 不执行，只编译；用 compile 而不是 ast.parse —— 后者漏掉编译阶段的检查
+            compile(source, str(f), "exec")
+        except SyntaxError as e:
+            location = f"第 {e.lineno} 行"
+            if e.offset:
+                location += f" 第 {e.offset} 列"
+            errors.append(f"{f.relative_to(app_path)} {location}：{e.msg}")
+        except Exception as e:
+            errors.append(f"{f.relative_to(app_path)} 读取/编译失败：{type(e).__name__}: {e}")
+    return {
+        "registration_error": registration_error,
+        "errors": errors,
+        "py_files": len(py_files),
+    }
 
 
 def preliminary_verify(state: CodeVerifyAgentInputState | DevelopGraphErrorState) -> Send:
@@ -305,17 +426,18 @@ def preliminary_verify(state: CodeVerifyAgentInputState | DevelopGraphErrorState
                 app_type="spark",
             )
         )
-    registration_error = _submit_registration_error(
-        project_name, bool(state.get("is_submit")),
+    check = check_analysis_project(
+        app_path, project_name=project_name,
+        is_submit=bool(state.get("is_submit")),
     )
-    if registration_error:
+    if check["registration_error"]:
         return Send(
             "data_analysis",
             {
                 "project_name": project_name,
                 "date": date,
                 "app_type": "spark",
-                "error_msg": registration_error,
+                "error_msg": check["registration_error"],
                 "task_list": original_task_list,
                 "task_num": len(original_task_list),
                 "is_repair": True,
@@ -325,35 +447,14 @@ def preliminary_verify(state: CodeVerifyAgentInputState | DevelopGraphErrorState
                 "project_id": state.get("project_id"),
             }
         )
-    py_files, _ = analysis_business_files(app_path)
-    errors: list[str] = []
-    if not py_files:
-        errors.append(f"项目 {app_path} 下没有找到任何业务 Python 代码（src/main/python）")
-    for f in py_files:
-        if len(errors) >= 20:
-            errors.append("……错误过多，只列出前 20 条")
-            break
-        try:
-            with tokenize.open(f) as fh:
-                source = fh.read()
-            # 不执行，只编译；用 compile 而不是 ast.parse —— 后者漏掉编译阶段的检查
-            compile(source, str(f), "exec")
-        except SyntaxError as e:
-            location = f"第 {e.lineno} 行"
-            if e.offset:
-                location += f" 第 {e.offset} 列"
-            errors.append(f"{f.relative_to(app_path)} {location}：{e.msg}")
-        except Exception as e:
-            errors.append(f"{f.relative_to(app_path)} 读取/编译失败：{type(e).__name__}: {e}")
-
-    if errors:
+    if check["errors"]:
         return Send(
             "data_analysis",
             {
                 "project_name": project_name,
                 "date": date,
                 "app_type": "spark",
-                "error_msg": "\n".join(errors),
+                "error_msg": "\n".join(check["errors"]),
                 "task_list": original_task_list,
                 "task_num": len(original_task_list),
                 "is_repair": True,

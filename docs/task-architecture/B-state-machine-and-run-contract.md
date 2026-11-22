@@ -332,9 +332,9 @@ thread，不落 `work.run`，不推进任务状态。
 ### 3.6 报告与摘要
 
 - 每个 run 产出的 md 落 `work.report`，不可变。
-- 报告变更后触发专家生成新版本 `work.digest`（带 `input_reports` 锚点）。
-- `ask_task` 先读最新 digest（同步）；digest 答不了再起 `consult` 执行（异步、独立 thread、不落 `work.run`，
-  结果以 notice 回来）。
+- **2026-11-22 修订**：不做专家/版本重建；Supervisor 在 summary 落库后写一条 `work.digest` 投影
+  （`input_reports` 为本次报告 ID），任务板与 `ask_task` 仍读 summary。
+- `ask_task` 细节通过 `consult` 执行（异步、独立 thread、不落 `work.run`，结果以 notice 回来）。
 
 ### 3.7 提交四态与验证已读
 

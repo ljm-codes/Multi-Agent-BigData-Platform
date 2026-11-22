@@ -125,9 +125,6 @@ async def submit_task(
         if app_type and app_type != workspace["app_type"]:
             return _json({"ok": False, "reason": "app_type_mismatch",
                           "message": f"工作区是 {workspace['app_type']}，不是 {app_type}"})
-        if workspace["app_type"] == "spark":
-            return _json({"ok": False, "reason": "analysis_not_implemented",
-                          "message": "Spark analysis pipeline 尚未接入（Phase 4.3）"})
         task = await work_registry.create_task(
             workspace_id=workspace_id, admin_id=admin_id,
             title=title, goal=task_goal, acceptance=acceptance,
@@ -143,9 +140,6 @@ async def submit_task(
         if app_type not in ("spark", "flink"):
             return _json({"ok": False, "reason": "bad_app_type",
                           "message": "app_type 只能是 flink 或 spark"})
-        if app_type == "spark":
-            return _json({"ok": False, "reason": "analysis_not_implemented",
-                          "message": "Spark analysis pipeline 尚未接入（Phase 4.3）"})
         result = await work_registry.create_workspace_and_task(
             admin_id=admin_id, app_type=app_type,
             title=str(workspace_title or title).strip() or title,
@@ -239,14 +233,14 @@ async def get_task(runtime: ToolRuntime, task_id: str) -> str:
 @tool
 async def ask_task(
         runtime: ToolRuntime, task_id: str, question: str = "",
-        target: Literal["auto", "summary", "dev", "verify"] = "auto",
+        target: Literal["auto", "summary", "dev", "analysis", "verify"] = "auto",
 ) -> str:
     """
-    作用：问某个任务的结果。summary 优先；代码/验证细节可指定 dev/verify 报告。
+    作用：问某个任务的结果。summary 优先；代码/验证细节可指定 dev/analysis/verify 报告。
     参数：
         task_id：任务 id；
         question：要问的问题；为空则返回最新 summary；
-        target：auto（默认）/ summary / dev / verify。
+        target：auto（默认）/ summary / dev / analysis / verify。
     返回：JSON；answer 是 summary agent 或对应报告的原文，source 标明来源。
           reviewed=true 表示本次回答包含验证结果，已验证报告已被标记为已查看。
     """

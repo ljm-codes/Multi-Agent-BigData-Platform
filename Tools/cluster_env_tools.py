@@ -42,7 +42,17 @@ conf = {
     "request.timeout.ms": 10000,
     "api.version.request.timeout.ms": 10000,
 }
-kafka_admin_client = None if not CONNECT_TO_CLUSTER else AdminClient(conf)
+_kafka_admin_client = None
+
+
+def _kafka_admin():
+    """Lazy 初始化：避免 connect_to_cluster=true 时后台 AdminClient 一直重试并刷连接日志。"""
+    global _kafka_admin_client
+    if not CONNECT_TO_CLUSTER:
+        return None
+    if _kafka_admin_client is None:
+        _kafka_admin_client = AdminClient(conf)
+    return _kafka_admin_client
 
 
 def _json(data) -> str:
@@ -498,10 +508,11 @@ _KAFKA_CONFIG_KEEP_KEYS = {
 
 
 def _kafka_metadata_topic():
-    """拉一次全量 metadata；topic 包在大写时也能命中。返回 ClusterMetadata 或 Raised。"""
-    if kafka_admin_client is None:
+    """拉一次全量 metadata；topic 包在大写时也能命中。返回 ClusterMetadata 或 None。"""
+    client = _kafka_admin()
+    if client is None:
         return None
-    return kafka_admin_client.list_topics(timeout=10)
+    return client.list_topics(timeout=10)
 
 
 @register_tool("DDA", priority=1)
@@ -515,12 +526,13 @@ def get_kafka_env() -> str:
     返回：JSON 字符串，含 cluster_access（enabled/disabled）、bootstrap_servers、
           live_probe（ok/failed/disabled）、brokers、controller_id、needs_config、message。
     """
-    if kafka_admin_client is None:
+    client = _kafka_admin()
+    if client is None:
         return _json({"cluster_access": "disabled", "live_probe": "failed",
                       "needs_config": False,
                       "message": "当前 Kafka 环境不可用，请询问用户"})
     try:
-        metadata = kafka_admin_client.list_topics(timeout=10)
+        metadata = client.list_topics(timeout=10)
     except Exception as exc:  # noqa: BLE001
         logger.warning("探测 Kafka 集群失败：%s: %s", type(exc).__name__, exc)
         return _json({"cluster_access": "enabled", "live_probe": "failed",
@@ -553,7 +565,7 @@ def list_kafka_topics() -> str:
     参数：无。
     返回：JSON 字符串，含 topics（topic/partitions/replication_factor）、total、needs_config。
     """
-    if kafka_admin_client is None:
+    if _kafka_admin() is None:
         return _json({"cluster_access": "disabled", "live_probe": "failed",
                       "needs_config": False,
                       "message": "当前 Kafka 环境不可用，请询问用户"})
@@ -590,7 +602,8 @@ def get_kafka_topic_desc(topic: str, include_configs: bool = False) -> str:
             该调用相对更贵，是否取由 Agent 自行决定。
     返回：JSON 字符串，含 exists、partitions、configs（include_configs=true 时）、message。
     """
-    if kafka_admin_client is None:
+    client = _kafka_admin()
+    if client is None:
         return _json({"cluster_access": "disabled", "live_probe": "failed",
                       "needs_config": False,
                       "message": "当前 Kafka 环境不可用，请询问用户"})
@@ -614,9 +627,9 @@ def get_kafka_topic_desc(topic: str, include_configs: bool = False) -> str:
     partitions = []
     try:
         tp_by_part = {p: TopicPartition(real_name, p) for p in tmd.partitions.keys()}
-        low_res = kafka_admin_client.list_offsets(
+        low_res = client.list_offsets(
             {tp: OffsetSpec.earliest() for tp in tp_by_part.values()}, request_timeout=10)
-        high_res = kafka_admin_client.list_offsets(
+        high_res = client.list_offsets(
             {tp: OffsetSpec.latest() for tp in tp_by_part.values()}, request_timeout=10)
         low_off = {tp.partition: fut.result(10).offset for tp, fut in low_res.items()}
         high_off = {tp.partition: fut.result(10).offset for tp, fut in high_res.items()}
@@ -644,7 +657,7 @@ def get_kafka_topic_desc(topic: str, include_configs: bool = False) -> str:
     if include_configs:
         try:
             from confluent_kafka.admin import ConfigResource
-            res = kafka_admin_client.describe_configs(
+            res = client.describe_configs(
                 [ConfigResource(ConfigResource.Type.TOPIC, real_name)], request_timeout=10)
             future = res[ConfigResource(ConfigResource.Type.TOPIC, real_name)]
             for name, entry in (future.result(10) or {}).items():
@@ -668,12 +681,13 @@ def get_kafka_consumer_groups() -> str:
     返回：JSON 字符串，含 groups（group_id/state/partitions/current_offset/log_end_offset/lag）、
           total_groups、needs_config。
     """
-    if kafka_admin_client is None:
+    client = _kafka_admin()
+    if client is None:
         return _json({"cluster_access": "disabled", "live_probe": "failed",
                       "needs_config": False,
                       "message": "当前 Kafka 环境不可用，请询问用户"})
     try:
-        fut = kafka_admin_client.list_consumer_groups(request_timeout=10)
+        fut = client.list_consumer_groups(request_timeout=10)
         listing = fut.result(10)  # list_consumer_groups 返回 Future，需 result() 取 ListConsumerGroupsResult
     except Exception as exc:  # noqa: BLE001
         logger.warning("列出 consumer groups 失败：%s: %s", type(exc).__name__, exc)
@@ -699,13 +713,13 @@ def get_kafka_consumer_groups() -> str:
         group_detail = {"group_id": group_id, "state": state}
         try:
             # 1) 成员数：describe_consumer_groups
-            dres = kafka_admin_client.describe_consumer_groups([group_id], request_timeout=10)
+            dres = client.describe_consumer_groups([group_id], request_timeout=10)
             desc = dres[group_id].result(10)
             members = list(getattr(desc, "members", None) or [])
             group_detail["members"] = len(members)
             # 2) 该组各分区已提交 offset（不给 partitions => 返回该组全部）
             off_req = [ConsumerGroupTopicPartitions(group_id)]
-            ores = kafka_admin_client.list_consumer_group_offsets(off_req, request_timeout=10)
+            ores = client.list_consumer_group_offsets(off_req, request_timeout=10)
             cgtp = ores[group_id].result(10)
             group_tps = list(getattr(cgtp, "topic_partitions", None) or [])
             commits = {}
@@ -713,7 +727,7 @@ def get_kafka_consumer_groups() -> str:
                 # tp.offset == -1 表示无提交 offset
                 commits[(tp.topic, tp.partition)] = None if getattr(tp, "offset", -1) < 0 else tp.offset
             # 3) log_end offset（纯 admin，不消费）算 lag
-            end_res = kafka_admin_client.list_offsets(
+            end_res = client.list_offsets(
                 {tp: OffsetSpec.latest() for tp in group_tps}, request_timeout=10)
             end_off = {(tp.topic, tp.partition): fut.result(10).offset for tp, fut in end_res.items()}
 

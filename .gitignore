@@ -72,3 +72,7 @@ metastore_db/
 
 video/
 daily-test/
+
+# 本地设计草稿，不提交
+/Task Architecture.md
+/docs/task-architecture/D-implementation-plan.md

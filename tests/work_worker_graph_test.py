@@ -16,8 +16,9 @@ from agent.code_verify_agent import (
     _cva_no_tool_route, _parent_command, _verify_end,
 )
 from agent.work_worker_graph import (
-    _verify_status, code_finish, compile_worker_graph, route_after_dev,
-    route_after_start, route_after_verify, start_node, submit_node,
+    _verify_status, code_finish, compile_worker_graph, route_after_analysis,
+    route_after_analysis_check, route_after_dev, route_after_start,
+    route_after_verify, start_node, submit_node,
 )
 
 
@@ -32,6 +33,8 @@ class WorkWorkerGraphTest(unittest.TestCase):
         self.assertIn("verify", nodes)  # CVA 直接作为节点
         self.assertNotIn("ver_handler", nodes)  # 不是把 CVA 节点铺开
         self.assertIn("dev", nodes)
+        self.assertIn("analysis", nodes)
+        self.assertIn("analysis_check", nodes)
         self.assertIn("summary", nodes)
         # CVA 子图输出必须在父状态里有 channel
         self.assertIn("verification", wwg.work_worker_graph.channels)
@@ -90,10 +93,23 @@ class WorkWorkerGraphTest(unittest.TestCase):
         self.assertEqual(_verify_status({"dev_ok": True, "verification": {
             "passed": False, "status": "completed"}}), "failed")
         self.assertEqual(_verify_status({"dev_ok": False}), "failed")
+        self.assertEqual(_verify_status({
+            "app_type": "spark", "analysis_ok": True,
+            "verification": {"passed": True, "status": "completed"},
+        }), "succeeded")
+        self.assertEqual(_verify_status({
+            "app_type": "spark", "analysis_ok": False,
+            "verification": {"passed": True, "status": "completed"},
+        }), "failed")
 
     def test_action_routing(self):
         base = {"project_name": "p", "date": "2026-11-21"}
         self.assertEqual(route_after_start({**base, "action": "run"}), "dev")
+        self.assertEqual(route_after_start({
+            **base, "action": "run", "app_type": "spark"}), "analysis")
+        self.assertEqual(route_after_start({
+            **base, "action": "run", "app_type": "spark",
+            "pipeline": ["analysis", "verify"]}), "analysis")
         self.assertEqual(route_after_start({**base, "action": "verify"}), "verify")
         self.assertEqual(route_after_start({**base, "action": "submit"}), "submit")
         self.assertEqual(route_after_start({"action": "verify"}), "code_finish")
@@ -102,6 +118,22 @@ class WorkWorkerGraphTest(unittest.TestCase):
             "code_finish")
         self.assertEqual(
             route_after_verify({"action": "run", "worker_repair": True}), "dev")
+        self.assertEqual(route_after_verify({
+            "action": "run", "worker_repair": True, "app_type": "spark"}),
+            "analysis")
+        self.assertEqual(route_after_analysis({"analysis_ok": True}),
+                         "analysis_check")
+        self.assertEqual(route_after_analysis({
+            "analysis_ok": False, "analysis_error": "syntax",
+            "repair_num": 1}), "analysis")
+        self.assertEqual(route_after_analysis({
+            "analysis_ok": False, "analysis_error": "syntax",
+            "repair_num": 5}), "summary")
+        self.assertEqual(route_after_analysis_check({"analysis_ok": True}),
+                         "verify")
+        self.assertEqual(route_after_analysis_check({
+            "analysis_ok": False, "analysis_error": "syntax",
+            "repair_num": 1}), "analysis")
 
     def test_submit_code_finish(self):
         result = code_finish({
@@ -244,6 +276,152 @@ class WorkerChildInterruptTest(unittest.IsolatedAsyncioTestCase):
                 wwg.Command(resume="answer"), config=config, context=context)
         self.assertEqual(calls[0], (False, None))
         self.assertEqual(calls[-1], (True, "answer"))
+
+    async def test_analysis_child_interrupt_pauses_parent_and_resumes_child(self):
+        wwg.compile_worker_graph(InMemorySaver())
+        calls = []
+
+        async def fake_analysis(state, runtime, *, resume=False, resume_answer=None):
+            calls.append((resume, resume_answer, state.get("task_id"),
+                          state.get("run_id")))
+            if not resume:
+                return {"__interrupt__": [{"value": {"q": "need-spark-info"}}]}
+            return {
+                "goto_": "work_end",
+                "from_": "data_analysis_agent",
+                "desc": "analysis failed after answer",
+            }
+
+        async def fake_summary(state, *, thread_id="", context=None):
+            return {
+                "summary_md": "summary",
+                "summary_headline": "summary",
+                "summary_thread_id": thread_id,
+                "summary_covers_verify": False,
+            }
+
+        task = {
+            "task_id": "t-analysis-interrupt",
+            "admin_id": 1,
+            "goal": "g",
+            "title": "t",
+            "workspace": {
+                "workspace_id": "w-analysis-interrupt",
+                "app_type": "spark",
+                "project_date": "2030-01-01",
+                "project_name": "p-analysis-interrupt",
+            },
+            "source_ref": {"action": "run"},
+        }
+        payload = {"mode": "attempt", "task": task, "run_id": "r-analysis-interrupt"}
+        inputs = {
+            "payload": payload, "task": task, "messages": [],
+            "app_type": "spark", "date": "2030-01-01",
+            "project_name": "p-analysis-interrupt", "status": "preliminary",
+            "is_worker": True,
+        }
+        config = {"configurable": {"thread_id": "worker-analysis-interrupt-test"}}
+        context = MainStateContext(
+            thread_id="worker-analysis-interrupt-test", user_id="1",
+            app_type="spark", date="2030-01-01")
+        with patch("agent.work_worker_graph.big_data_analysis_code_agent",
+                   fake_analysis), \
+                patch("agent.work_worker_graph.summarize_worker_result",
+                      fake_summary):
+            first = await wwg.work_worker_graph.ainvoke(
+                inputs, config=config, context=context)
+            self.assertIn("__interrupt__", first)
+            raw = first["__interrupt__"]
+            item = (raw if isinstance(raw, list) else [raw])[0]
+            value = item.get("value") if isinstance(item, dict) else item.value
+            self.assertEqual(value, {"q": "need-spark-info"})
+
+            await wwg.work_worker_graph.ainvoke(
+                wwg.Command(resume="spark answer"), config=config, context=context)
+        self.assertTrue(calls[0][0] is False)
+        self.assertEqual(calls[0][2], "t-analysis-interrupt")
+        self.assertEqual(calls[-1][:2], (True, "spark answer"))
+
+    async def test_spark_analysis_path_reaches_summary(self):
+        wwg.compile_worker_graph(InMemorySaver())
+        verify_inputs = []
+
+        async def fake_analysis(state, runtime, *, resume=False, resume_answer=None):
+            return {
+                "source": "data_analysis_agent",
+                "source_msg": "analysis done",
+                "app_type": "spark",
+                "project_name": "p-analysis",
+                "date": "2030-01-01",
+                "original_task_list": ["analyze"],
+                "is_repair": True,
+                "is_submit": False,
+                "task_id": "t-analysis",
+                "run_id": "r-analysis",
+                "status": "preliminary",
+            }
+
+        class FakeVerify:
+            async def ainvoke(self, inputs, config=None, context=None):
+                verify_inputs.append(inputs)
+                return {
+                    "verification": {"passed": True, "status": "completed"},
+                    "desc": "verify ok",
+                    "verify_report": "verify ok",
+                    "worker_repair": False,
+                }
+
+        async def fake_summary(state, *, thread_id="", context=None):
+            return {
+                "summary_md": "summary ok",
+                "summary_headline": "summary ok",
+                "summary_thread_id": thread_id,
+                "summary_covers_verify": True,
+            }
+
+        task = {
+            "task_id": "t-analysis",
+            "admin_id": 1,
+            "goal": "analyze",
+            "title": "t",
+            "workspace": {
+                "workspace_id": "w-analysis",
+                "app_type": "spark",
+                "project_date": "2030-01-01",
+                "project_name": "p-analysis",
+            },
+            "source_ref": {"action": "run"},
+        }
+        payload = {"mode": "attempt", "task": task, "run_id": "r-analysis",
+                   "pipeline": ["analysis", "verify"]}
+        inputs = {
+            "payload": payload, "task": task, "messages": [],
+            "app_type": "spark", "date": "2030-01-01",
+            "project_name": "p-analysis", "status": "preliminary",
+            "is_worker": True,
+        }
+        config = {"configurable": {"thread_id": "worker-analysis-happy-test"}}
+        context = MainStateContext(
+            thread_id="worker-analysis-happy-test", user_id="1",
+            app_type="spark", date="2030-01-01")
+        with patch("agent.work_worker_graph.big_data_analysis_code_agent",
+                   fake_analysis), \
+                patch("agent.work_worker_graph.check_analysis_project",
+                      return_value={"registration_error": "", "errors": [],
+                                    "py_files": 1}), \
+                patch.object(code_verify_agent, "work_verify_agent", FakeVerify()), \
+                patch("agent.work_worker_graph.summarize_worker_result",
+                      fake_summary):
+            result = await wwg.work_worker_graph.ainvoke(
+                inputs, config=config, context=context)
+        self.assertEqual(result["worker_status"], "succeeded")
+        kinds = [item["kind"] for item in result["worker_reports"]]
+        self.assertIn("analysis", kinds)
+        self.assertIn("verify", kinds)
+        self.assertIn("summary", kinds)
+        self.assertEqual(verify_inputs[0]["source_msg"], "analysis done")
+        self.assertEqual(verify_inputs[0]["task_id"], "t-analysis")
+        self.assertEqual(verify_inputs[0]["run_id"], "r-analysis")
 
     async def test_child_interrupt_handles_multiple_gates(self):
         wwg.compile_worker_graph(InMemorySaver())
