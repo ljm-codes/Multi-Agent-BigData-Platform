@@ -14,6 +14,7 @@ import VerificationCard from '@/components/VerificationCard.vue'
 import InquiryPanel from '@/components/InquiryPanel.vue'
 import TaskGatePanel from '@/components/TaskGatePanel.vue'
 import ProjectResourcesPanel from '@/components/ProjectResourcesPanel.vue'
+import PrivateGraphPanel from '@/components/PrivateGraphPanel.vue'
 import ToolTracePanel from '@/components/ToolTracePanel.vue'
 import {createTicket, openBackgroundSocket} from '@/api/background'
 import {sendSystemEvent} from '@/api/chat'
@@ -28,6 +29,7 @@ const collapsed = ref(false)
 const tab = ref('active')
 const sidebarWidth = ref(260)
 const resizing = ref(false)
+const privateThreadId = ref('')
 
 const session = computed(() => chat.viewSession)
 const currentThreadId = computed(() => chat.viewThreadId)
@@ -296,9 +298,19 @@ async function loadIdes() {
 function newChat() {
   uiError.value = ''
   tab.value = 'active'
+  privateThreadId.value = ''
   chat.newChat()
   input.value = ''
   nextTick(autoGrow)
+}
+
+async function openPrivatePanel(threadId) {
+  if (!threadId) return
+  try {
+    if (threadId !== currentThreadId.value) await selectThread(threadId)
+  } finally {
+    privateThreadId.value = threadId
+  }
 }
 
 function syncTabForThread(threadId) {
@@ -311,6 +323,7 @@ function syncTabForThread(threadId) {
 
 async function selectThread(threadId) {
   if (!threadId) return
+  privateThreadId.value = ''
   uiError.value = ''
   syncTabForThread(threadId)
   await chat.selectThread(threadId)
@@ -822,6 +835,7 @@ function logout() {
               @pin="onPin"
               @archive="onArchive"
               @remove="onRemove"
+              @private="openPrivatePanel"
           />
         </template>
       </div>
@@ -856,6 +870,14 @@ function logout() {
     </aside>
 
     <main class="main">
+      <PrivateGraphPanel
+          v-if="privateThreadId"
+          :key="privateThreadId"
+          :thread-id="privateThreadId"
+          :thread-title="threadStore.titleOf(privateThreadId)"
+          @back="privateThreadId = ''"
+      />
+      <template v-else>
       <header class="main-head">
         <span class="title">{{ title }}</span>
         <span v-if="projectName" class="project-chip" :title="`当前会话项目：${projectName}`">
@@ -1032,6 +1054,7 @@ function logout() {
             @open-project="openProject"
         />
       </div>
+      </template>
     </main>
   </div>
 </template>

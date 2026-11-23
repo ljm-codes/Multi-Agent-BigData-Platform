@@ -18,6 +18,11 @@ from langgraph.types import Command, interrupt
 from SPO.main_agent_state_model import (
     CodeVerifyAgentMainState, MainStateContext, content_text,
 )
+from Tasks.monitor_private_graph_chunk import stream_agent_events
+from Tasks.work_retry import (
+    ANALYSIS_RETRY_POLICY, DEV_RETRY_POLICY, VERIFY_RETRY_POLICY,
+    build_retry_hint, node_attempt, stage_errors,
+)
 from Tasks.work_threads import analysis_thread_id, verify_thread_id
 from agent import code_verify_agent
 from agent.data_develop_agent import (
@@ -45,6 +50,10 @@ class WorkWorkerState(CodeVerifyAgentMainState):
     run_id: NotRequired[str]
     action: NotRequired[str]
     pipeline: NotRequired[list[str]]
+    # supervisor 的 CVA-only 重试：同工作区只跑 verify，然后 summary
+    retry_stage: NotRequired[str]
+    retry_hint: NotRequired[str]
+    auto_verify_retry: NotRequired[bool]
     submit_ok: NotRequired[bool]
     submit_report: NotRequired[str]
     submit_result: NotRequired[dict[str, Any] | None]
@@ -124,20 +133,41 @@ def start_node(state: WorkWorkerState) -> dict[str, Any]:
     action = str((task.get("source_ref") or {}).get("action") or "run")
     if action not in ("run", "verify", "submit"):
         action = "run"
+    retry_stage = str(payload.get("retry_stage") or "").strip()
+    retry_hint = str(payload.get("retry_hint") or "").strip()
+    auto_verify_retry = retry_stage == "verify"
+    if auto_verify_retry:
+        # supervisor 在 CVA 异常后只重排 verify；同工作区，不修改、不提交
+        action = "verify"
     app_type = workspace.get("app_type") or "flink"
     date = workspace.get("project_date") or datetime.now().strftime("%Y-%m-%d")
-    task_list = [task.get("goal") or task.get("title") or "完成用户任务"]
-    if action == "verify":
+    base_task_list = [task.get("goal") or task.get("title") or "完成用户任务"]
+    if task.get("acceptance"):
+        base_task_list.append(f"验收标准：{task['acceptance']}")
+    if task.get("constraints"):
+        base_task_list.append(f"约束：{task['constraints']}")
+    failure_brief = str(payload.get("failure_brief") or "").strip()
+    if failure_brief and action == "run" and not auto_verify_retry:
+        base_task_list.append(f"上次失败简报（不要重复）：\n{failure_brief}")
+    if auto_verify_retry:
+        task_list = ["仅重新验证现有项目；代码没有改动；不要修改代码，不要提交。"]
+        original_task_list = [
+            *base_task_list,
+            "本次仅重新验证现有项目；不要修改代码，不要提交。",
+        ]
+        source_msg = "现有项目未做任何修改（自动重试验证）"
+    elif action == "verify":
         task_list = ["仅验证现有项目；不要修改代码，不要提交。"]
+        original_task_list = task_list
+        source_msg = task_list[0]
     elif action == "submit":
         task_list = ["提交现有已通过验证的项目；不要修改代码。"]
-    if action == "run" and task.get("acceptance"):
-        task_list.append(f"验收标准：{task['acceptance']}")
-    if action == "run" and task.get("constraints"):
-        task_list.append(f"约束：{task['constraints']}")
-    failure_brief = str(payload.get("failure_brief") or "").strip()
-    if failure_brief and action == "run":
-        task_list.append(f"上次失败简报（不要重复）：\n{failure_brief}")
+        original_task_list = task_list
+        source_msg = task_list[0]
+    else:
+        task_list = base_task_list
+        original_task_list = task_list
+        source_msg = task_list[0]
     return {
         "task": task,
         "task_id": str(task.get("task_id") or ""),
@@ -145,6 +175,9 @@ def start_node(state: WorkWorkerState) -> dict[str, Any]:
         "attempt_no": int(task.get("attempt") or 1),
         "action": action,
         "pipeline": [str(item) for item in (payload.get("pipeline") or [])],
+        "retry_stage": retry_stage,
+        "retry_hint": retry_hint,
+        "auto_verify_retry": auto_verify_retry,
         "is_worker": True,
         "app_type": app_type,
         "date": date,
@@ -152,9 +185,9 @@ def start_node(state: WorkWorkerState) -> dict[str, Any]:
         "project_id": workspace.get("workspace_id") or "",
         "analysis_thread_id": analysis_thread_id(
             str(task.get("task_id") or ""), str(payload.get("run_id") or "")),
-        "original_task_list": task_list,
+        "original_task_list": original_task_list,
         "source": "worker",
-        "source_msg": task_list[0],
+        "source_msg": source_msg,
         "status": "preliminary",
         "is_submit": action == "run" and bool(
             payload.get("is_submit")
@@ -204,13 +237,17 @@ async def dev_node(state: WorkWorkerState, runtime: Runtime) -> dict[str, Any]:
         dev_input["human_suggestion"] = state["human_suggestion"]
     if state.get("repair_num"):
         dev_input["repair_num"] = state["repair_num"]
+    retry_hint = build_retry_hint("dev", node_attempt(runtime))
+    if retry_hint:
+        dev_input["retry_hint"] = retry_hint
 
     resuming = _is_resuming(state, "dev")
-    result = await big_data_develop_code_agent(
-        dev_input, runtime,
-        resume=resuming,
-        resume_answer=state.get("worker_child_answer"),
-    )
+    async with stage_errors("dev"):
+        result = await big_data_develop_code_agent(
+            dev_input, runtime,
+            resume=resuming,
+            resume_answer=state.get("worker_child_answer"),
+        )
     if isinstance(result, dict) and result.get("__interrupt__"):
         return _pending_child("dev", result)
     if not isinstance(result, dict):
@@ -271,18 +308,22 @@ async def analysis_node(state: WorkWorkerState, runtime: Runtime) -> dict[str, A
         analysis_input["error_msg"] = state["analysis_error"]
     elif state.get("worker_repair"):
         analysis_input["error_msg"] = (
-            state.get("desc") or "验证未通过，请按验证报告修复")
+                state.get("desc") or "验证未通过，请按验证报告修复")
     if state.get("human_suggestion"):
         analysis_input["human_suggestion"] = state["human_suggestion"]
     if state.get("repair_num"):
         analysis_input["repair_num"] = state["repair_num"]
+    retry_hint = build_retry_hint("analysis", node_attempt(runtime))
+    if retry_hint:
+        analysis_input["retry_hint"] = retry_hint
 
     resuming = _is_resuming(state, "analysis")
-    result = await big_data_analysis_code_agent(
-        analysis_input, runtime,
-        resume=resuming,
-        resume_answer=state.get("worker_child_answer"),
-    )
+    async with stage_errors("analysis"):
+        result = await big_data_analysis_code_agent(
+            analysis_input, runtime,
+            resume=resuming,
+            resume_answer=state.get("worker_child_answer"),
+        )
     if isinstance(result, dict) and result.get("__interrupt__"):
         return _pending_child("analysis", result)
     if not isinstance(result, dict):
@@ -360,6 +401,10 @@ def analysis_check_node(state: WorkWorkerState) -> dict[str, Any]:
 
 
 def route_after_start(state: WorkWorkerState) -> str:
+    if state.get("retry_stage") == "verify":
+        # supervisor 的 CVA-only 重试：同工作区只跑 verify
+        return ("verify" if state.get("project_name") and state.get("date")
+                else "code_finish")
     action = state.get("action") or "run"
     if action in ("verify", "submit"):
         if not state.get("project_name") or not state.get("date"):
@@ -405,18 +450,26 @@ async def verify_node(state: WorkWorkerState, runtime: Runtime) -> dict[str, Any
     task_id = str(state.get("task_id") or "")
     run_id = str(state.get("run_id") or "")
     resuming = _is_resuming(state, "verify")
-    verify_input = {
-        "source": state.get("source") or "data_develop_agent",
-        "source_msg": (state.get("dev_report")
+    auto_retry = bool(state.get("auto_verify_retry"))
+    base_source_msg = (state.get("dev_report")
                        or state.get("analysis_report")
                        or state.get("source_msg")
-                       or state.get("desc") or ""),
+                       or state.get("desc") or "")
+    retry_hint = "\n".join(x for x in (
+        str(state.get("retry_hint") or "").strip(),
+        build_retry_hint("verify", node_attempt(runtime)),
+    ) if x)
+    verify_input = {
+        "source": "system_retry" if auto_retry else (
+            state.get("source") or "data_develop_agent"),
+        "source_msg": ("现有项目未做任何修改（自动重试验证）"
+                       if auto_retry else base_source_msg),
         "app_type": state.get("app_type") or "flink",
         "project_name": state.get("project_name") or "",
         "date": state.get("date"),
         "original_task_list": state.get("original_task_list") or [],
         "is_repair": bool(state.get("is_repair", False)),
-        "is_submit": bool(state.get("is_submit", False)),
+        "is_submit": bool(state.get("is_submit", False)) and not auto_retry,
         "is_ops": bool(state.get("is_ops", False)),
         "is_worker": True,
         "status": state.get("status") or "preliminary",
@@ -425,6 +478,8 @@ async def verify_node(state: WorkWorkerState, runtime: Runtime) -> dict[str, Any
         "run_id": run_id,
         "attempt_no": state.get("attempt_no"),
     }
+    if retry_hint:
+        verify_input["retry_hint"] = retry_hint
     if state.get("repair_num"):
         verify_input["repair_num"] = state.get("repair_num")
     if state.get("deep_task_id"):
@@ -433,16 +488,22 @@ async def verify_node(state: WorkWorkerState, runtime: Runtime) -> dict[str, Any
         verify_input["background_msg"] = state.get("background_msg")
     inputs: Any = (Command(resume=state.get("worker_child_answer"))
                    if resuming else verify_input)
-    result = await agent.ainvoke(
-        inputs,
-        config={
-            "configurable": {
-                "thread_id": verify_thread_id(task_id, run_id),
+    async with stage_errors("verify"):
+        result, interrupts = await stream_agent_events(
+            agent,
+            inputs,
+            config={
+                "configurable": {
+                    "thread_id": verify_thread_id(task_id, run_id),
+                },
+                "tags": ["agent:code_verify_worker"],
             },
-            "tags": ["agent:code_verify_worker"],
-        },
-        context=runtime.context,
-    )
+            context=runtime.context,
+            thread_id=str(getattr(runtime.context, "thread_id", "") or ""),
+            agent="code_verify",
+        )
+        if interrupts:
+            result = {**result, "__interrupt__": interrupts}
     if isinstance(result, dict) and result.get("__interrupt__"):
         return _pending_child("verify", result)
     if not isinstance(result, dict):
@@ -465,7 +526,8 @@ def route_after_verify(state: WorkWorkerState) -> str:
     if state.get("worker_child_pending"):
         return "child_interrupt"
     if state.get("action") == "verify":
-        return "code_finish"
+        # 用户主动 verify：只是验证；supervisor 的 CVA-only 重试必须继续 summary
+        return "summary" if state.get("auto_verify_retry") else "code_finish"
     if not state.get("worker_repair"):
         return "summary"
     return "analysis" if state.get("app_type") == "spark" else "dev"
@@ -489,10 +551,11 @@ def route_after_child_interrupt(state: WorkWorkerState) -> str:
 async def submit_node(state: WorkWorkerState) -> dict[str, Any]:
     task = state.get("task") or {}
     workspace = task.get("workspace") or {}
-    result = await submit_existing_project(
-        task, workspace, str(state.get("run_id") or ""),
-        int(state.get("attempt_no") or 1),
-    )
+    async with stage_errors("submit"):
+        result = await submit_existing_project(
+            task, workspace, str(state.get("run_id") or ""),
+            int(state.get("attempt_no") or 1),
+        )
     message = str((result or {}).get("msg") or "")
     forbidden = "集群被明令禁止启用" in message
     ok = (isinstance(result, dict)
@@ -544,7 +607,8 @@ def code_finish(state: WorkWorkerState) -> dict[str, Any]:
 
 
 def _verify_status(state: WorkWorkerState) -> str:
-    # verify-only 不走 dev/analysis，但验证结论仍以 CVA 为准
+    """只按流程是否走完判定；用例通过率属于质量结论，交给 router/人工审阅。"""
+    # verify-only 不走 dev/analysis
     if state.get("action") != "verify":
         if state.get("app_type") == "spark":
             if not state.get("analysis_ok"):
@@ -554,13 +618,13 @@ def _verify_status(state: WorkWorkerState) -> str:
     verification = state.get("verification")
     if not isinstance(verification, dict):
         return "failed"
-    if verification.get("passed") is True:
-        return "succeeded"
-    if verification.get("passed") is False:
-        return "failed"
-    if verification.get("status") in ("running", "handed_off"):
+    status = str(verification.get("status") or "")
+    if status in ("running", "handed_off"):
         return "needs_human"
-    return "failed"
+    if status in ("failed", "error", "timeout"):
+        return "failed"
+    # completed：验证流程已走完，passed 真假不决定任务成败
+    return "succeeded"
 
 
 async def summary_node(state: WorkWorkerState, runtime: Runtime) -> dict[str, Any]:
@@ -572,8 +636,9 @@ async def summary_node(state: WorkWorkerState, runtime: Runtime) -> dict[str, An
     analysis_report = str(state.get("analysis_report") or "")
     merged = {**state, "verify_report": verify_report,
               "analysis_report": analysis_report}
-    updates = await summarize_worker_result(
-        merged, thread_id=thread_id, context=runtime.context)
+    async with stage_errors("summary"):
+        updates = await summarize_worker_result(
+            merged, thread_id=thread_id, context=runtime.context)
     status = _verify_status(state)
     reports: list[dict[str, Any]] = []
     if state.get("dev_report"):
@@ -605,10 +670,19 @@ worker_builder = StateGraph(
     context_schema=cast("ContextT", MainStateContext)
 )
 worker_builder.add_node("start", cast("StateNode", start_node))
-worker_builder.add_node("dev", cast("StateNode", dev_node))
-worker_builder.add_node("analysis", cast("StateNode", analysis_node))
+worker_builder.add_node(
+    "dev", cast("StateNode", dev_node),
+    retry_policy=DEV_RETRY_POLICY,
+)
+worker_builder.add_node(
+    "analysis", cast("StateNode", analysis_node),
+    retry_policy=ANALYSIS_RETRY_POLICY,
+)
 worker_builder.add_node("analysis_check", cast("StateNode", analysis_check_node))
-worker_builder.add_node("verify", cast("StateNode", verify_node))
+worker_builder.add_node(
+    "verify", cast("StateNode", verify_node),
+    retry_policy=VERIFY_RETRY_POLICY,
+)
 worker_builder.add_node("child_interrupt", cast("StateNode", child_interrupt_node))
 worker_builder.add_node("submit", cast("StateNode", submit_node))
 worker_builder.add_node("code_finish", cast("StateNode", code_finish))

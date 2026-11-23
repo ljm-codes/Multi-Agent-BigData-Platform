@@ -125,6 +125,9 @@ async def _background_runner(thread_id: str, user_id: str, input_state: dict):
         # 运维转交的开发线程：深层测试转后台后用感知层续跑，收尾/解锁交给 dev_handover
         from Tasks.dev_handover import run_ops_reflow
         return await run_ops_reflow(thread_id, input_state)
+    if isinstance(input_state, dict):
+        # 防御：别让上一轮遗留的系统事件顶掉这次后台续跑
+        input_state = {**input_state, "system_event": ""}
     return await main_graph.ainvoke(
         input_state,
         config={"configurable": {"thread_id": thread_id}},

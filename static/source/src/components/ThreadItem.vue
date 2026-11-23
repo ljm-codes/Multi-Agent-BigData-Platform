@@ -13,7 +13,7 @@ const props = defineProps({
   projectName: { type: String, default: '' },
 })
 
-const emit = defineEmits(['select', 'rename', 'pin', 'archive', 'remove', 'toggle'])
+const emit = defineEmits(['select', 'rename', 'pin', 'archive', 'remove', 'toggle', 'private'])
 
 const open = ref(false)
 const root = ref(null)
@@ -36,6 +36,11 @@ function onClick() {
   if (editing.value) return
   if (props.selectable) emit('toggle', threadId.value)
   else emit('select', threadId.value)
+}
+
+function openPrivate() {
+  open.value = false
+  emit('private', threadId.value)
 }
 
 /** 就地重命名：把标题换成输入框，Enter/失焦提交，Esc 取消 */
@@ -91,6 +96,14 @@ onBeforeUnmount(() => document.removeEventListener('click', onDocumentClick))
       </span>
     </span>
 
+    <button
+        v-if="!selectable && !editing"
+        class="more private-btn"
+        title="查看私有图"
+        @click.stop="openPrivate"
+    >
+      图
+    </button>
     <button v-if="!selectable && !editing" class="more" title="更多" @click.stop="open = !open">
       …
     </button>
@@ -216,6 +229,9 @@ onBeforeUnmount(() => document.removeEventListener('click', onDocumentClick))
 .more:hover {
   color: var(--text);
   background: var(--bg);
+}
+.private-btn {
+  font-size: 12px;
 }
 .menu {
   position: absolute;

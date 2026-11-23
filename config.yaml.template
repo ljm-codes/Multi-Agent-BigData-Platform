@@ -74,6 +74,7 @@ model:
   # huggingface_id: 'Qwen/Qwen2.5-7B-Instruct'
   params:
     temperature: 0.8
+    stream_usage: true   # 流式请求也要 usage，缓存命中才看得到
     extra_body:
       thinking:
         type: 'disabled'

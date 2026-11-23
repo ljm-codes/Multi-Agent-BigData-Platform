@@ -4,21 +4,26 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from langchain_core.messages import AIMessage
+from langchain.agents.middleware import ModelResponse
+from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.checkpoint.memory import InMemorySaver
 
 from SPO.main_agent_state_model import MainStateContext
+from Tasks.work_retry import WorkerStageError, retry_on_transient
 from agent import code_verify_agent
 from agent import work_summary_agent
 from agent import work_worker_graph as wwg
+from middleware.compose import ComposedModelResult
+from middleware.tool_call_guard import ToolCallHistoryGuard
 
 from agent.code_verify_agent import (
     _cva_no_tool_route, _parent_command, _verify_end,
 )
 from agent.work_worker_graph import (
-    _verify_status, code_finish, compile_worker_graph, route_after_analysis,
-    route_after_analysis_check, route_after_dev, route_after_start,
-    route_after_verify, start_node, submit_node,
+    _verify_status, code_finish, compile_worker_graph, dev_node,
+    route_after_analysis, route_after_analysis_check, route_after_dev,
+    route_after_start, route_after_verify, start_node, submit_node,
+    verify_node,
 )
 
 
@@ -90,8 +95,9 @@ class WorkWorkerGraphTest(unittest.TestCase):
         self.assertEqual(route_after_dev({"dev_ok": False}), "summary")
         self.assertEqual(_verify_status({"dev_ok": True, "verification": {
             "passed": True, "status": "completed"}}), "succeeded")
+        # 用例失败属于质量结论，流程走完就算成功，交给 router/人工审阅
         self.assertEqual(_verify_status({"dev_ok": True, "verification": {
-            "passed": False, "status": "completed"}}), "failed")
+            "passed": False, "status": "completed"}}), "succeeded")
         self.assertEqual(_verify_status({"dev_ok": False}), "failed")
         self.assertEqual(_verify_status({
             "app_type": "spark", "analysis_ok": True,
@@ -554,6 +560,361 @@ class WorkerChildInterruptTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIsInstance(calls[0], wwg.Command)
         self.assertIsInstance(calls[-1], wwg.Command)
         self.assertEqual(calls[-1].resume, "verify-answer")
+
+
+class WorkerRetryAndGuardTest(unittest.IsolatedAsyncioTestCase):
+    """CVA Guard、节点重试提示、stage 标记与 verify-only 路由。"""
+
+    @classmethod
+    def setUpClass(cls):
+        compile_worker_graph(None)
+
+    def test_cva_middleware_has_guard(self):
+        self.assertTrue(any(
+            isinstance(item, ToolCallHistoryGuard)
+            for item in code_verify_agent.verify_agent_middleware
+        ))
+
+    async def test_guard_clears_invalid_tool_calls(self):
+        msg = AIMessage(
+            content="",
+            tool_calls=[],
+            invalid_tool_calls=[{
+                "type": "invalid_tool_call",
+                "id": "call_bad",
+                "name": "get_jar_by_maven",
+                "args": '{"maven_list": {',
+                "error": "json truncated",
+            }],
+        )
+
+        async def handler(request):
+            return ModelResponse(result=[msg])
+
+        guard = ToolCallHistoryGuard("code_verify")
+        response = await guard.awrap_model_call(SimpleNamespace(), handler)
+        out = response.result[0]
+        self.assertEqual(out.invalid_tool_calls, [])
+        self.assertIn("[系统]", out.content)
+
+    async def test_verify_chat_merge_keeps_repairs_before_response(self):
+        repair = ToolMessage(content="repair", tool_call_id="call_repair")
+
+        async def fake_before(*args, **kwargs):
+            return {"messages": [repair]}
+
+        async def fake_chain(request, handler):
+            return ComposedModelResult(model_response=ModelResponse(
+                result=[AIMessage(content="ok", id="new-ai")]))
+
+        state = {"messages": [], "usage_metadata": None}
+        runtime = SimpleNamespace(
+            context=MainStateContext(thread_id="t", user_id="1"))
+        with patch.object(code_verify_agent, "run_before_model", fake_before), \
+                patch.object(code_verify_agent, "verify_agent_chain", fake_chain):
+            commands = await code_verify_agent._verify_agent_chat(state, runtime)
+        messages = commands[0].update["messages"]
+        self.assertEqual(messages[0].content, "repair")
+        self.assertEqual(messages[1].content, "ok")
+
+    def test_start_node_auto_verify_retry(self):
+        state = start_node({
+            "payload": {
+                "run_id": "r2",
+                "retry_stage": "verify",
+                "retry_hint": "上一轮异常：BadRequestError",
+            },
+            "task": {
+                "task_id": "t",
+                "goal": "写 Flink 作业",
+                "acceptance": "能编译",
+                "source_ref": {"action": "run", "is_submit": True},
+                "workspace": {
+                    "workspace_id": "w",
+                    "app_type": "flink",
+                    "project_date": "2030-01-01",
+                    "project_name": "p",
+                },
+            },
+        })
+        self.assertEqual(state["action"], "verify")
+        self.assertTrue(state["auto_verify_retry"])
+        self.assertFalse(state["is_submit"])
+        self.assertEqual(state["retry_hint"], "上一轮异常：BadRequestError")
+        self.assertIn("本次仅重新验证现有项目",
+                      "\n".join(state["original_task_list"]))
+        self.assertIn("写 Flink 作业", "\n".join(state["original_task_list"]))
+
+    def test_retry_routing(self):
+        self.assertEqual(route_after_start({
+            "retry_stage": "verify", "project_name": "p", "date": "d"}), "verify")
+        self.assertEqual(route_after_start({"retry_stage": "verify"}),
+                         "code_finish")
+        self.assertEqual(route_after_verify({
+            "action": "verify", "auto_verify_retry": True}), "summary")
+        self.assertEqual(route_after_verify({"action": "verify"}),
+                         "code_finish")
+
+    def test_node_retry_policies(self):
+        for name in ("dev", "analysis", "verify"):
+            policy = wwg.worker_builder.nodes[name].retry_policy
+            self.assertIsNotNone(policy)
+            self.assertEqual(policy.max_attempts, 3)
+        for name in ("submit", "child_interrupt", "summary"):
+            self.assertIsNone(wwg.worker_builder.nodes[name].retry_policy)
+
+    async def test_dev_node_injects_retry_hint(self):
+        captured = {}
+
+        async def fake_dev(state, runtime, *, resume=False, resume_answer=None):
+            captured.update(state)
+            return {
+                "source_msg": "ok",
+                "project_name": "p",
+                "date": "d",
+                "original_task_list": ["t"],
+                "is_repair": True,
+                "is_submit": False,
+                "status": "preliminary",
+            }
+
+        retry_on_transient("dev")(TimeoutError("slow"))
+        runtime = SimpleNamespace(
+            execution_info=SimpleNamespace(node_attempt=2),
+            context=MainStateContext(
+                thread_id="t", user_id="1", app_type="flink", date="d"),
+        )
+        state = {
+            "app_type": "flink",
+            "original_task_list": ["t"],
+            "is_repair": True,
+            "project_name": "p",
+            "date": "d",
+            "is_submit": False,
+            "task_id": "t",
+            "run_id": "r",
+            "attempt_no": 1,
+        }
+        with patch.object(wwg, "big_data_develop_code_agent", fake_dev):
+            await dev_node(state, runtime)
+        self.assertIn("retry_hint", captured)
+        self.assertIn("第 2 次执行", captured["retry_hint"])
+        self.assertIn("TimeoutError", captured["retry_hint"])
+
+    async def test_dev_stage_tagging(self):
+        async def fake_dev(*args, **kwargs):
+            raise ValueError("boom")
+
+        runtime = SimpleNamespace(
+            execution_info=SimpleNamespace(node_attempt=1),
+            context=MainStateContext(thread_id="t", user_id="1"),
+        )
+        state = {
+            "app_type": "flink",
+            "original_task_list": ["t"],
+            "is_repair": True,
+            "project_name": "p",
+            "date": "d",
+        }
+        with patch.object(wwg, "big_data_develop_code_agent", fake_dev):
+            with self.assertRaises(WorkerStageError) as ctx:
+                await dev_node(state, runtime)
+        self.assertEqual(ctx.exception.stage, "dev")
+
+    async def test_verify_stage_tagging(self):
+        class BrokenAgent:
+            async def ainvoke(self, *args, **kwargs):
+                raise RuntimeError("400")
+
+        runtime = SimpleNamespace(
+            execution_info=SimpleNamespace(node_attempt=1),
+            context=MainStateContext(thread_id="t", user_id="1"),
+        )
+        state = {
+            "task_id": "t",
+            "run_id": "r",
+            "app_type": "flink",
+            "date": "d",
+            "project_name": "p",
+            "original_task_list": ["t"],
+        }
+        with patch.object(code_verify_agent, "work_verify_agent", BrokenAgent()):
+            with self.assertRaises(WorkerStageError) as ctx:
+                await verify_node(state, runtime)
+        self.assertEqual(ctx.exception.stage, "verify")
+
+    async def test_submit_stage_tagging(self):
+        async def fake_submit(*args, **kwargs):
+            raise RuntimeError("submit boom")
+
+        state = {
+            "task": {"task_id": "t", "workspace": {"workspace_id": "w"}},
+            "run_id": "r",
+            "attempt_no": 1,
+        }
+        with patch.object(wwg, "submit_existing_project", fake_submit):
+            with self.assertRaises(WorkerStageError) as ctx:
+                await submit_node(state)
+        self.assertEqual(ctx.exception.stage, "submit")
+
+
+class WorkerVerifyRetryIntegrationTest(unittest.IsolatedAsyncioTestCase):
+    """真实 worker 图：第一次 CVA 异常，第二次 verify-only 不跑 dev。"""
+
+    async def asyncSetUp(self):
+        wwg.compile_worker_graph(InMemorySaver())
+
+    async def asyncTearDown(self):
+        wwg.compile_worker_graph(None)
+
+    async def test_verify_retry_skips_dev_and_reaches_summary(self):
+        dev_calls = []
+        verify_calls = []
+
+        async def fake_dev(state, runtime, *, resume=False, resume_answer=None):
+            dev_calls.append(state)
+            return {
+                "source_msg": "dev ok",
+                "project_name": "p-retry",
+                "date": "2030-01-01",
+                "original_task_list": ["t"],
+                "is_repair": False,
+                "is_submit": False,
+                "status": "preliminary",
+                "source": "data_develop_agent",
+            }
+
+        async def fake_verify(*args, **kwargs):
+            verify_calls.append(1)
+            if len(verify_calls) == 1:
+                raise RuntimeError("400 bad request")
+            return {
+                "verification": {"passed": True, "status": "completed"},
+                "desc": "verified",
+                "type": "info",
+            }
+
+        async def fake_summary(state, *, thread_id="", context=None):
+            return {
+                "summary_md": "done",
+                "summary_headline": "done",
+                "summary_thread_id": thread_id,
+                "summary_covers_verify": True,
+            }
+
+        def task(*, with_coords):
+            return {
+                "task_id": "t-retry",
+                "admin_id": 1,
+                "goal": "g",
+                "title": "t",
+                "source_ref": {"action": "run"},
+                "workspace": {
+                    "workspace_id": "w-retry",
+                    "app_type": "flink",
+                    "project_date": "2030-01-01",
+                    "project_name": "p-retry" if with_coords else "",
+                },
+            }
+
+        fake_agent = SimpleNamespace(ainvoke=fake_verify)
+        with patch.object(wwg, "big_data_develop_code_agent", fake_dev), \
+                patch.object(code_verify_agent, "work_verify_agent", fake_agent), \
+                patch.object(wwg, "summarize_worker_result", fake_summary):
+            with self.assertRaises(WorkerStageError) as ctx:
+                await wwg.run_worker({
+                    "mode": "attempt",
+                    "pipeline": ["dev", "verify"],
+                    "task": task(with_coords=False),
+                    "run_id": "r-1",
+                    "thread_id": "worker-retry-1",
+                })
+            self.assertEqual(ctx.exception.stage, "verify")
+            self.assertEqual(len(dev_calls), 1)
+
+            envelope = await wwg.run_worker({
+                "mode": "attempt",
+                "pipeline": ["verify"],
+                "retry_stage": "verify",
+                "retry_hint": "上一轮异常：RuntimeError: 400",
+                "task": task(with_coords=True),
+                "run_id": "r-2",
+                "thread_id": "worker-retry-2",
+            })
+
+        self.assertEqual(envelope["status"], "succeeded")
+        self.assertEqual(len(dev_calls), 1)  # verify-only 不再跑 dev
+        self.assertEqual(len(verify_calls), 2)
+        kinds = [item["kind"] for item in envelope["reports"]]
+        self.assertIn("verify", kinds)
+        self.assertIn("summary", kinds)
+
+    async def test_verify_transient_error_retries_same_node(self):
+        dev_calls = []
+        verify_inputs = []
+
+        async def fake_dev(state, runtime, *, resume=False, resume_answer=None):
+            dev_calls.append(1)
+            return {
+                "source_msg": "dev ok",
+                "project_name": "p-retry",
+                "date": "2030-01-01",
+                "original_task_list": ["t"],
+                "is_repair": False,
+                "is_submit": False,
+                "status": "preliminary",
+                "source": "data_develop_agent",
+            }
+
+        async def fake_verify(inputs, config=None, context=None):
+            verify_inputs.append(inputs)
+            if len(verify_inputs) == 1:
+                raise TimeoutError("temporary network failure")
+            return {
+                "verification": {"passed": True, "status": "completed"},
+                "desc": "verified",
+                "type": "info",
+            }
+
+        async def fake_summary(state, *, thread_id="", context=None):
+            return {
+                "summary_md": "done",
+                "summary_headline": "done",
+                "summary_thread_id": thread_id,
+                "summary_covers_verify": True,
+            }
+
+        fake_agent = SimpleNamespace(ainvoke=fake_verify)
+        with patch.object(wwg, "big_data_develop_code_agent", fake_dev), \
+                patch.object(code_verify_agent, "work_verify_agent", fake_agent), \
+                patch.object(wwg, "summarize_worker_result", fake_summary):
+            envelope = await wwg.run_worker({
+                "mode": "attempt",
+                "pipeline": ["dev", "verify"],
+                "task": {
+                    "task_id": "t-retry-transient",
+                    "admin_id": 1,
+                    "goal": "g",
+                    "title": "t",
+                    "source_ref": {"action": "run"},
+                    "workspace": {
+                        "workspace_id": "w-retry-transient",
+                        "app_type": "flink",
+                        "project_date": "2030-01-01",
+                        "project_name": "",
+                    },
+                },
+                "run_id": "r-transient",
+                "thread_id": "worker-retry-transient",
+            })
+
+        self.assertEqual(envelope["status"], "succeeded")
+        self.assertEqual(len(dev_calls), 1)
+        self.assertEqual(len(verify_inputs), 2)
+        self.assertIsInstance(verify_inputs[0], dict)
+        self.assertNotIn("retry_hint", verify_inputs[0])
+        self.assertIn("第 2 次执行", verify_inputs[1]["retry_hint"])
+        self.assertIn("TimeoutError", verify_inputs[1]["retry_hint"])
 
 
 if __name__ == "__main__":

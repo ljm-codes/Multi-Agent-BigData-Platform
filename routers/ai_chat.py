@@ -20,11 +20,16 @@ from sqlalchemy.dialects.postgresql import insert
 
 from SPO.main_agent_state_model import MainStateContext, content_text
 from SPO.postgresql_model import AdminThread
-from SPO.work_model import WorkTask, WorkTurn, WorkWorkspace
+from SPO.work_model import WorkRun, WorkTask, WorkTurn, WorkWorkspace
 from SPO.route_results import RouteResponse, ResultCode
 from Tasks.background_broker import background_broker, background_registry
+from Tasks.monitor_private_graph_chunk import pg_chunk, project_messages
 from Tasks.project_registry import admin_id_of, project_registry
 from Tasks.work_registry import architecture_enabled, project_status_of
+from Tasks.work_threads import (
+    analysis_thread_id, dev_thread_id, parse_worker_thread_id,
+    summary_thread_id, verify_thread_id,
+)
 from Tasks.verification_registry import verification_registry
 from Tools.log_settings import LogSetting
 from Tools.tool_trace_store import tool_trace_store
@@ -70,6 +75,10 @@ class ResumeRequest(BaseModel):
     # info_inquiry 追问：list[{"question": "...", "reply": "..."}]
     answer: dict[str, Any] | list[dict[str, Any]] | Literal["yes", "y", "no", "n"] = Field(
         description="人工回复；CVA 为 dict，info_inquiry 为 question/reply 列表")
+
+
+class PrivateGraphRequest(BaseModel):
+    thread_id: str = Field(description="worker 私图 thread：task:{task_id}:run:{run_id}")
 
 
 class ChatResponse(BaseModel):
@@ -640,7 +649,8 @@ async def chat_stream(req: ChatRequest, request: Request) -> StreamingResponse:
 
         ctx: dict[str, Any] = {"output": {}, "interrupted": False}
         async for event, data in _stream_user_turn(
-                graph, thread_id, req.user_id, {"input_msg": human_msg}, ctx):
+                graph, thread_id, req.user_id,
+                {"input_msg": human_msg, "system_event": ""}, ctx):
             yield _sse(event, data)
             if event == "error":
                 return
@@ -683,7 +693,9 @@ async def chat(req: ChatRequest, request: Request) -> RouteResponse:
         code, msg = failure
         return RouteResponse.error(msg=msg, code=code)
 
-    result = await _run_user_turn(graph, thread_id, req.user_id, {"input_msg": human_msg})
+    result = await _run_user_turn(
+        graph, thread_id, req.user_id,
+        {"input_msg": human_msg, "system_event": ""})
     usage = await _usage_payload(graph, thread_id)
     await _finalize_project_turn(graph, thread_id, req.user_id, _is_interrupted(result))
     if _is_interrupted(result):
@@ -1598,3 +1610,304 @@ async def background_ws(
         if ver_queue is not None:
             verification_registry.unsubscribe(ver_queue)
         await unregister_ws(user_id, websocket)
+
+
+_WORKER_THREAD_SUFFIXES = ("", ":dev", ":verify", ":analysis", ":summary")
+
+
+async def _private_graph_run(thread_id: str) -> dict[str, Any] | None:
+    """worker 线程 -> run/task 归属；不是 worker 线程或 run 不存在返回 None。"""
+    parsed = parse_worker_thread_id(str(thread_id or ""))
+    if parsed is None:
+        return None
+    task_id, run_id = parsed
+    base = f"task:{task_id}:run:{run_id}"
+    if str(thread_id or "") not in {base + suffix for suffix in _WORKER_THREAD_SUFFIXES}:
+        return None
+    async with AsyncSessionLocal() as session:
+        row = (await session.execute(
+            select(WorkRun, WorkTask)
+            .join(WorkTask, WorkTask.task_id == WorkRun.task_id)
+            .where(WorkRun.run_id == run_id)
+        )).first()
+    if row is None:
+        return None
+    run, task = row
+    if str(run.thread_id or "") != base:
+        return None
+    return {
+        "thread_id": base,
+        "task_id": task_id,
+        "run_id": str(run.run_id),
+        "admin_id": int(task.admin_id),
+        "status": str(run.status or ""),
+        "attempt_no": int(run.attempt_no or 0),
+    }
+
+
+async def _run_status(run_id: str) -> str:
+    async with AsyncSessionLocal() as session:
+        return str(await session.scalar(
+            select(WorkRun.status).where(WorkRun.run_id == run_id)
+        ) or "")
+
+
+async def _checkpoint_usage(saver: Any, thread_id: str) -> dict[str, Any] | None:
+    """单个私图线程的 usage 汇总；读不到返回 None。"""
+    try:
+        checkpoint = await saver.aget_tuple({"configurable": {"thread_id": thread_id}})
+        values = ((getattr(checkpoint, "checkpoint", None) or {})
+                  .get("channel_values") or {})
+        messages = list(values.get("messages") or [])
+        return usage_from_messages(messages) if messages else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+@route.get("/private_graph/sessions")
+async def private_graph_sessions(
+        request: Request,
+        thread_id: str = Query(..., description="聊天会话 id"),
+        limit: int = Query(default=50, ge=1, le=200),
+) -> RouteResponse:
+    """某个聊天会话提交过的私有图（worker run）列表，附三个 Agent 的 token 总量。"""
+    admin_id = int(request.state.info.get("id"))
+    owner = await _thread_owner(thread_id)
+    if owner is None:
+        return RouteResponse.error(msg="会话不存在", code=ResultCode.NOT_FOUND)
+    if owner != admin_id:
+        return RouteResponse.error(msg="只能查看自己的会话", code=ResultCode.UNAUTHORIZED)
+    async with AsyncSessionLocal() as session:
+        rows = (await session.execute(
+            select(WorkRun, WorkTask, WorkWorkspace)
+            .join(WorkTask, WorkTask.task_id == WorkRun.task_id)
+            .outerjoin(WorkWorkspace, WorkWorkspace.workspace_id == WorkTask.workspace_id)
+            .where(
+                WorkTask.origin_thread_id == thread_id,
+                WorkTask.admin_id == admin_id,
+            )
+            .order_by(WorkRun.created_at.desc())
+            .limit(limit)
+        )).all()
+
+    graph = getattr(request.app.state, "main_graph", None)
+    saver = getattr(graph, "checkpointer", None)
+    data = []
+    for run, task, workspace in rows:
+        app_type = str(workspace.app_type or "") if workspace is not None else ""
+        run_usage: dict[str, Any] | None = None
+        if saver is not None:
+            tids = []
+            if app_type != "spark":
+                tids.append(dev_thread_id(task.task_id, run.run_id))
+            if app_type != "flink":
+                tids.append(analysis_thread_id(task.task_id, run.run_id))
+            tids.extend([
+                verify_thread_id(task.task_id, run.run_id),
+                summary_thread_id(task.task_id, run.run_id),
+            ])
+            usages = await asyncio.gather(*[
+                _checkpoint_usage(saver, tid) for tid in tids
+            ])
+            total: dict[str, Any] | None = None
+            provider = model = ""
+            for item in usages:
+                if not item:
+                    continue
+                total = merge_usage(total, item.get("total") or {})
+                provider = provider or str(item.get("provider") or "")
+                model = model or str(item.get("model") or "")
+            if total and total.get("total"):
+                run_usage = {**total, "provider": provider, "model": model}
+        data.append({
+            "thread_id": run.thread_id,
+            "task_id": task.task_id,
+            "run_id": run.run_id,
+            "title": task.title or task.goal or "未命名任务",
+            "attempt_no": run.attempt_no,
+            "status": run.status,
+            "app_type": app_type,
+            "usage": run_usage,
+            "created_at": run.created_at,
+        })
+    return RouteResponse.ok(data=jsonable_encoder(data))
+
+
+@route.post("/private_graph")
+async def private_graph_stream(req: PrivateGraphRequest, request: Request) -> StreamingResponse:
+    """私有图实时块：连上先回填专家节点聚合的前缀，之后逐块推送。"""
+    admin_id = int(request.state.info.get("id"))
+    run = await _private_graph_run(req.thread_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="私有图线程不存在")
+    if run["admin_id"] != admin_id:
+        raise HTTPException(status_code=401, detail="只能查看自己的任务")
+    base = run["thread_id"]
+
+    async def event_stream():
+        yield _sse("meta", {
+            "thread_id": base, "task_id": run["task_id"],
+            "run_id": run["run_id"], "run_status": run["status"],
+            "attempt_no": run["attempt_no"],
+        })
+        if run["status"] != "running":
+            yield _sse("done", {"thread_id": base, "status": run["status"]})
+            return
+
+        monitor_queue = pg_chunk.subscribe(base)
+        tool_queue = tool_trace_store.subscribe()
+        status = await _run_status(run["run_id"])
+        if status != "running":
+            pg_chunk.unsubscribe(base)
+            tool_trace_store.unsubscribe(tool_queue)
+            yield _sse("done", {"thread_id": base, "status": status})
+            return
+
+        out: asyncio.Queue = asyncio.Queue()
+
+        async def pump_monitor() -> None:
+            while True:
+                await out.put(await monitor_queue.get())
+
+        async def pump_tools() -> None:
+            while True:
+                payload = await tool_queue.get()
+                record = (payload or {}).get("record") or {}
+                if record.get("thread_id") != base:
+                    continue
+                await out.put({**record, "type": "tool"})
+
+        pumps = [
+            asyncio.create_task(pump_monitor()),
+            asyncio.create_task(pump_tools()),
+        ]
+        try:
+            while True:
+                try:
+                    event = await asyncio.wait_for(out.get(), timeout=30)
+                except asyncio.TimeoutError:
+                    status = await _run_status(run["run_id"])
+                    if status != "running":
+                        yield _sse("done", {"thread_id": base, "status": status})
+                        return
+                    yield _sse("ping", {"thread_id": base})
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                event.setdefault("thread_id", base)
+                yield _sse(str(event.get("type") or "message"), event)
+        except asyncio.CancelledError:
+            raise
+        finally:
+            for pump in pumps:
+                pump.cancel()
+            for pump in pumps:
+                try:
+                    await pump
+                except asyncio.CancelledError:
+                    pass
+            pg_chunk.unsubscribe(base)
+            tool_trace_store.unsubscribe(tool_queue)
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@route.get("/private_graph/history")
+async def private_graph_history(
+        request: Request,
+        thread_id: str = Query(..., description="worker 私图 thread，可带 :dev/:verify 等后缀"),
+        limit: int = Query(default=200, ge=1, le=500),
+) -> RouteResponse:
+    """私有图历史：各专家 checkpoint 消息 + 工具轨迹。"""
+    admin_id = int(request.state.info.get("id"))
+    run = await _private_graph_run(thread_id)
+    if run is None:
+        return RouteResponse.error(msg="私有图线程不存在", code=ResultCode.NOT_FOUND)
+    if run["admin_id"] != admin_id:
+        return RouteResponse.error(msg="只能查看自己的任务", code=ResultCode.UNAUTHORIZED)
+
+    graph = getattr(request.app.state, "main_graph", None)
+    saver = getattr(graph, "checkpointer", None)
+    task_id, run_id, base = run["task_id"], run["run_id"], run["thread_id"]
+    specs = [
+        ("data_develop", dev_thread_id(task_id, run_id)),
+        ("data_analysis", analysis_thread_id(task_id, run_id)),
+        ("code_verify", verify_thread_id(task_id, run_id)),
+        ("work_summary", summary_thread_id(task_id, run_id)),
+    ]
+    errors: list[dict[str, Any]] = []
+    agents: list[dict[str, Any]] = []
+    usage_total: dict[str, Any] | None = None
+    provider = model = ""
+    if saver is None:
+        errors.append({"agent": "checkpointer", "error": "checkpointer 未初始化"})
+
+    for agent, agent_thread in specs:
+        messages: list[Any] = []
+        if saver is not None:
+            try:
+                checkpoint = await saver.aget_tuple(
+                    {"configurable": {"thread_id": agent_thread}})
+                values = ((getattr(checkpoint, "checkpoint", None) or {})
+                          .get("channel_values") or {})
+                messages = list(values.get("messages") or [])
+            except Exception as exc:  # noqa: BLE001
+                errors.append({
+                    "agent": agent,
+                    "error": f"{type(exc).__name__}: {exc}",
+                })
+        items, total = project_messages(messages, limit=limit)
+        usage = usage_from_messages(messages) if messages else {}
+        if usage:
+            usage_total = merge_usage(usage_total, usage.get("total") or {})
+            provider = provider or str(usage.get("provider") or "")
+            model = model or str(usage.get("model") or "")
+        agents.append({
+            "agent": agent,
+            "thread_id": agent_thread,
+            "message_total": total,
+            "messages": items,
+            "usage": usage.get("total") if usage else None,
+        })
+
+    tools: list[dict[str, Any]] = []
+    # 每个 Agent 单独取，避免 CVA 的几百条把 dev/analysis 的工具挤出 limit
+    for agent, _ in specs:
+        try:
+            rows = await tool_trace_store.list(base, limit=limit, agent=agent)
+            tools.extend(dict(record) for record in rows)
+        except Exception as exc:  # noqa: BLE001
+            errors.append({
+                "agent": f"tools:{agent}",
+                "error": f"{type(exc).__name__}: {exc}",
+            })
+    tools.sort(key=lambda record: str(record.get("started_at") or ""))
+    for record in tools:
+        output = str(record.get("output") or "")
+        if len(output) > 20_000:
+            record["output"] = output[:20_000]
+            record["output_truncated"] = True
+
+    return RouteResponse.ok(data=jsonable_encoder({
+        "thread_id": base,
+        "task_id": task_id,
+        "run_id": run_id,
+        "run_status": run["status"],
+        "attempt_no": run["attempt_no"],
+        "agents": agents,
+        "tools": tools,
+        "usage": {
+            "total": usage_total,
+            "provider": provider,
+            "model": model,
+        },
+        "errors": errors,
+    }))

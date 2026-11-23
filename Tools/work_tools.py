@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 from typing import Any, Literal
 
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import HumanMessage, ToolMessage
 from langchain_core.tools import tool
 from Tools.registry import AgentToolRuntime
 
@@ -37,6 +37,37 @@ def _last_human(runtime: AgentToolRuntime) -> HumanMessage | None:
     return None
 
 
+_MAX_REQUIREMENTS_CHARS = 24_000
+_MAX_REQUIREMENT_MESSAGES = 12
+
+
+def _user_requirements(runtime: AgentToolRuntime) -> list[str]:
+    """当前任务相关的用户原话；以上一次 submit_task 为界，防止旧任务污染新任务。"""
+    messages = list((runtime.state or {}).get("messages") or [])
+    start = 0
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
+        if (isinstance(message, ToolMessage)
+                and str(getattr(message, "name", "") or "") == "submit_task"):
+            start = index + 1
+            break
+    texts: list[str] = []
+    for message in messages[start:]:
+        if not isinstance(message, HumanMessage):
+            continue
+        text = content_text(message.content).strip()
+        if text and text not in texts:
+            texts.append(text)
+    kept: list[str] = []
+    total = 0
+    for text in reversed(texts[-_MAX_REQUIREMENT_MESSAGES:]):
+        if kept and total + len(text) > _MAX_REQUIREMENTS_CHARS:
+            break
+        kept.append(text)
+        total += len(text)
+    return list(reversed(kept))
+
+
 @tool
 async def submit_task(
         runtime: AgentToolRuntime,
@@ -55,7 +86,7 @@ async def submit_task(
     作用：把用户这次的任务交给 Supervisor；新项目会先建占位 workspace，真实目录由 worker 创建。
     参数：
         task_title：任务短标题；
-        task_goal：任务目标/要做的事；
+        task_goal：任务目标/要做的事；必须完整保留用户原始需求（数字/字段/权重/topic/输出/时间口径），不要压缩或改写；系统会附加会话中的用户原话；
         workspace_id：已有工作区的 id；为空表示新项目；
         app_type：新项目的类型 flink/spark；有 workspace_id 时以工作区为准；
         workspace_title/workspace_description：新项目的标题/说明；
@@ -85,6 +116,16 @@ async def submit_task(
         return _json({"ok": False, "reason": "missing_goal",
                       "message": "task_goal 不能为空"})
 
+    # router 的 task_goal 可能被压缩；把本轮用户原话原样附进 goal，worker 直接按原文执行
+    requirements = _user_requirements(runtime)
+    goal = str(task_goal or "").strip()
+    if requirements:
+        original = "\n\n".join(
+            f"[用户原话 {index + 1}]\n{text}"
+            for index, text in enumerate(requirements)
+        )
+        goal = f"{goal}\n\n【用户原始需求（逐字保留，不得删减/改写）】\n{original}"
+
     # 防绕过：当前工作区/会话（或 worker thread 前缀对应的任务）还有 open gate 时，
     # 不允许 router 通过新建任务绕过验证/提交确认。
     pending = await work_supervisor.find_open_gate(
@@ -112,7 +153,7 @@ async def submit_task(
                           "message": f"{action} 必须指定已有 workspace_id"})
         result = await work_supervisor.request_action(
             workspace_id=workspace_id, admin_id=admin_id,
-            action=action, title=title, goal=str(task_goal or ""),
+            action=action, title=title, goal=goal,
             origin_thread_id=thread_id,
         )
         if not result.get("ok"):
@@ -138,10 +179,13 @@ async def submit_task(
                           "message": f"工作区是 {workspace['app_type']}，不是 {app_type}"})
         task = await work_registry.create_task(
             workspace_id=workspace_id, admin_id=admin_id,
-            title=title, goal=task_goal, acceptance=acceptance,
+            title=title, goal=goal, acceptance=acceptance,
             source="human", origin_thread_id=thread_id,
             status="active", priority=priority,
-            source_ref={"action": "run", "is_submit": bool(is_submit)},
+            source_ref={
+                "action": "run", "is_submit": bool(is_submit),
+                "requirements": requirements,
+            },
         )
         if task is None:
             return _json({"ok": False, "reason": "task_create_failed"})
@@ -155,9 +199,12 @@ async def submit_task(
             admin_id=admin_id, app_type=app_type,
             title=str(workspace_title or title).strip() or title,
             description=str(workspace_description or task_goal).strip(),
-            thread_id=thread_id, goal=task_goal, acceptance=acceptance,
+            thread_id=thread_id, goal=goal, acceptance=acceptance,
             source="human", priority=priority,
-            source_ref={"action": "run", "is_submit": bool(is_submit)},
+            source_ref={
+                "action": "run", "is_submit": bool(is_submit),
+                "requirements": requirements,
+            },
         )
         if result is None:
             return _json({"ok": False, "reason": "workspace_create_failed"})

@@ -20,7 +20,6 @@ from uuid import uuid4
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import tool
 from langgraph.types import Command, interrupt
-from langgraph.prebuilt import ToolRuntime
 from Tools.registry import AgentToolRuntime
 from lxml import etree
 
@@ -75,6 +74,8 @@ async def _materialize_after_init(runtime: AgentToolRuntime) -> str:
     except Exception as exc:  # noqa: BLE001
         logger.warning("初始化项目时拷贝环境配置失败：%s: %s", type(exc).__name__, exc)
         return f"项目已创建，但环境配置拷贝失败：{type(exc).__name__}: {exc}"
+
+
 java_maven_dir = dda_config.get("java_maven_lib_dir", "~/.m2/repository")
 logger = LogSetting.create(__name__)
 
@@ -1101,7 +1102,8 @@ def add_big_data_app_code(runtime: AgentToolRuntime, new_code: str, file_path: s
 
 @register_tool(AGENT_NAME)
 @tool
-def view_app_interval_code(runtime: AgentToolRuntime, file_path: str, start_idx: int, end_idx: int | None = None) -> str:
+def view_app_interval_code(runtime: AgentToolRuntime, file_path: str, start_idx: int,
+                           end_idx: int | None = None) -> str:
     """
     查看指定区间的大数据应用代码
     参数:
@@ -1138,6 +1140,84 @@ def view_app_interval_code(runtime: AgentToolRuntime, file_path: str, start_idx:
     except Exception as e:
         logger.error(f"查看文件 {file_path} 失败{type(e).__name__}: {e}")
         return f"查看文件 {file_path} 失败{type(e).__name__}: {e}"
+
+
+_LIST_SKIP_DIRS = {"target", ".git", ".idea", "__pycache__", "node_modules"}
+_TEXT_SUFFIXES = {
+    ".java", ".py", ".xml", ".md", ".properties", ".yaml", ".yml",
+    ".json", ".txt", ".sql", ".sh", ".conf",
+}
+
+
+@register_tool(AGENT_NAME)
+@tool
+def list_project_files(runtime: AgentToolRuntime, sub_dir: str = "") -> str:
+    """
+    列出项目里已有的文件（相对项目路径 + 行数），写代码/修复前用来确认现有结构。
+    参数:
+        sub_dir: 可选，项目内相对子目录，如：src/main/java/com/fm
+    返回:
+        排序后的项目相对路径列表；超过上限会提示截断
+    注意:
+        - 只读，不会创建/修改任何文件
+        - 修复或自动重试时先调用本工具，禁止新建并行目录或第二个 main 类
+    """
+    app_type = runtime.context.app_type
+    date = runtime.context.date
+    p_name = runtime.state.get("project_name")
+    if not p_name:
+        return "项目未初始化，请先调用 initialize_project 进行初始化"
+    app_path = (ROOT_BASE_DIR_PATH / "tmp_code" / app_type / date / p_name).resolve()
+    if not app_path.is_dir():
+        return "项目未初始化，请先调用 initialize_project 进行初始化"
+    base = app_path
+    raw_sub = (sub_dir or "").strip()
+    if raw_sub:
+        rel = Path(raw_sub)
+        if rel.is_absolute() or rel.root or rel.drive or ".." in rel.parts:
+            return "sub_dir 只能是项目内的相对路径，不能是绝对路径或包含 .."
+        base = (app_path / rel).resolve()
+        if not base.is_relative_to(app_path):
+            return "sub_dir 必须落在项目目录内"
+        if not base.exists():
+            return f"目录 {raw_sub} 不存在"
+        if not base.is_dir():
+            return f"{raw_sub} 不是目录"
+    try:
+        files = sorted(
+            (f for f in base.rglob("*") if f.is_file()
+             and not any(part in _LIST_SKIP_DIRS
+                         for part in f.relative_to(app_path).parts)),
+            key=lambda f: f.relative_to(app_path).as_posix(),
+        )
+    except OSError as e:
+        logger.error(f"列出项目文件失败{type(e).__name__}: {e}")
+        return f"列出项目文件失败{type(e).__name__}: {e}"
+    lines: list[str] = []
+    truncated = False
+    for f in files:
+        rel = f.relative_to(app_path).as_posix()
+        try:
+            if f.suffix.lower() in _TEXT_SUFFIXES:
+                text = f.read_text(encoding="utf-8", errors="replace")
+                meta = f"{len(text.splitlines())} 行"
+            else:
+                meta = f"{f.stat().st_size} B"
+        except OSError:
+            meta = "读取失败"
+        lines.append(f"{rel}（{meta}）")
+        if len(lines) >= 400 or sum(len(item) + 1 for item in lines) >= 20000:
+            truncated = True
+            break
+    if not lines:
+        return f"目录 {raw_sub or '.'} 下没有文件"
+    header = (f"项目 {p_name} 下的文件（共 {len(files)} 个"
+              f"{'，已截断' if truncated else ''}）：")
+    return "\n".join([
+        header,
+        *lines,
+        "提示：已有同名类/主类优先修改；禁止新建并行架构或第二个 main 类。",
+    ])
 
 
 @register_tool(AGENT_NAME)

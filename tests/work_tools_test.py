@@ -22,6 +22,16 @@ from Tools.work_tools import (
 class WorkToolsTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         await async_engine.dispose()
+        # 离线测试：checker/reminder 会查 node1 YARN，集群不可达时会把首轮
+        # schedule 拖 20s+，这里只验证 submit_task/supervisor 的落库语义。
+        self._cluster_patchers = [
+            patch("Tasks.work_supervisor.scan_checker_proposals",
+                  new=AsyncMock(return_value=0)),
+            patch.object(WorkSupervisor, "_remind_checker",
+                         new=AsyncMock(return_value=None)),
+        ]
+        for patcher in self._cluster_patchers:
+            patcher.start()
         self.thread_id = f"tool-test-{uuid.uuid4()}"
         self.runtime = SimpleNamespace(
             state={"messages": [HumanMessage(content="写一个 Flink 作业", id="msg-1")]},
@@ -47,6 +57,8 @@ class WorkToolsTest(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         await self.sup.stop()
+        for patcher in getattr(self, "_cluster_patchers", []):
+            patcher.stop()
         async with AsyncSessionLocal() as session:
             task_rows = (await session.scalars(
                 select(WorkTask).where(WorkTask.origin_thread_id == self.thread_id)

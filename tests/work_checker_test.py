@@ -108,7 +108,9 @@ class WorkCheckerTest(unittest.IsolatedAsyncioTestCase):
         async def fake_resolve(check):
             return workspace, "app-test"
 
+        # connect_to_cluster=false 时 scan_checker_proposals 会直接跳过，测试里放开
         with patch.object(work_checker, "resolve_workspace", fake_resolve), \
+                patch.object(work_checker, "connect_to_cluster", True), \
                 patch.dict(config, {"task_architecture": {
                     "creation_policy": "ask_first"}}, clear=False):
             created = await scan_checker_proposals(check_ids=[check_id])

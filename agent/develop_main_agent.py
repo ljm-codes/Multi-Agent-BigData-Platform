@@ -5,7 +5,7 @@ from uuid import uuid4
 
 from langchain.agents.middleware import ModelRequest, ModelResponse
 from langchain.chat_models import init_chat_model
-from langchain_core.messages import HumanMessage, SystemMessage, BaseMessage, AIMessage
+from langchain_core.messages import HumanMessage, SystemMessage, BaseMessage, AIMessage, RemoveMessage
 from langgraph.constants import START, END
 from langgraph.graph import StateGraph
 from langgraph.prebuilt import ToolNode
@@ -55,25 +55,41 @@ dispatch_middleware = [
 dispatch_model_chain = chain_model_call_wrappers(dispatch_middleware)
 
 
+def _stale_system_events(messages: list[BaseMessage] | None) -> list[RemoveMessage]:
+    """清掉上一轮遗留的 gate 系统事件，避免它们反复干扰 router。"""
+    return [
+        RemoveMessage(id=message.id)
+        for message in messages or []
+        if isinstance(message, SystemMessage)
+        and str(message.content or "").startswith("【系统事件】")
+        and getattr(message, "id", None)
+    ]
+
+
 def develop_msg_handler(state: DevelopAgentInputState) -> DevelopAgentMainState:
     # TODO: 目前仅仅只是将输入的消息添加到消息列表中，
     #    未来将会加上对应的注入风险检测 与 运维Agent 传入的消息进行处理
     system_event = str(state.get("system_event") or "").strip()
+    stale_events = _stale_system_events(state.get("messages"))
     if system_event:
         # 系统事件（gate 已答复/仅查看）只作为尾部 SystemMessage 跑一轮 router；
         # 不产生人类消息、不重置项目 turn，也不允许派发新任务。
+        # 事件必须消费掉：通道不清空的话，下一轮人类消息会被这条旧事件顶掉。
         return {
-            "messages": [SystemMessage(content=system_event, id=str(uuid4()))],
+            "messages": [*stale_events, SystemMessage(content=system_event, id=str(uuid4()))],
             "is_background": False,
             "is_system_event": True,
+            "system_event": "",
         }
     background = bool(state.get("is_background"))
     update = {
         # 显式给 id：项目登记表要用 HumanMessage.id 作为对话区间起点
-        "messages": [HumanMessage(content=state["input_msg"], id=str(uuid4()))],
+        "messages": [*stale_events, HumanMessage(content=state["input_msg"], id=str(uuid4()))],
         # 普通消息显式写 False，避免上一轮后台回流留下的状态把这次误判成后台续跑
         "is_background": background,
         "is_system_event": False,
+        # 防御：旧 checkpoint 里可能还留着上一轮的系统事件
+        "system_event": "",
         # 旧项目字段保留给旧 checkpoint 收尾兼容；新通道不再写入
         "project_turn_start_id": "",
         "project_summary": "",

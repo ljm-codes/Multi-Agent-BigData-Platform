@@ -3,6 +3,7 @@ import asyncio
 import unittest
 import uuid
 from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock, patch
 
 from sqlalchemy import delete, select
 
@@ -10,6 +11,7 @@ from SPO.work_model import (
     WorkDigest, WorkGate, WorkLease, WorkNotice, WorkReport, WorkRun, WorkTask,
     WorkTurn, WorkWorkspace,
 )
+from Tasks.work_retry import WorkerStageError
 from Tasks.work_supervisor import (
     WorkSupervisor, next_task_status, run_result_status,
 )
@@ -20,6 +22,16 @@ class WorkSupervisorTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         # 每个用例是新 loop；先丢掉上个 loop 的 asyncpg 连接
         await async_engine.dispose()
+        # 离线测试：checker/reminder 会查 node1 YARN，集群不可达时会把首轮
+        # schedule 拖 20s+，这里只验证 supervisor 的队列/重试语义。
+        self._cluster_patchers = [
+            patch("Tasks.work_supervisor.scan_checker_proposals",
+                  new=AsyncMock(return_value=0)),
+            patch.object(WorkSupervisor, "_remind_checker",
+                         new=AsyncMock(return_value=None)),
+        ]
+        for patcher in self._cluster_patchers:
+            patcher.start()
         self.workspace_id = str(uuid.uuid4())
         self.task_id = str(uuid.uuid4())
         self.run_id = str(uuid.uuid4())
@@ -80,6 +92,8 @@ class WorkSupervisorTest(unittest.IsolatedAsyncioTestCase):
             await session.commit()
         # IsolatedAsyncioTestCase 每个用例换 loop；不 dispose 会复用上个 loop 的 asyncpg 连接
         await async_engine.dispose()
+        for patcher in getattr(self, "_cluster_patchers", []):
+            patcher.stop()
 
     def _supervisor(self) -> WorkSupervisor:
         async def runner(payload):
@@ -398,10 +412,126 @@ class WorkSupervisorTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(next_task_status("cancelled", 1, 3), "cancelled")
         self.assertEqual(next_task_status("failed", 1, 3), "active")
         self.assertEqual(next_task_status("failed", 3, 3), "failed")
+        # stage/action 语义
+        self.assertEqual(next_task_status(
+            "failed", 1, 3, failed_stage="dev"), "active")
+        self.assertEqual(next_task_status(
+            "failed", 1, 3, failed_stage="verify"), "active")
+        self.assertEqual(next_task_status(
+            "failed", 1, 3, failed_stage="summary"), "failed")
+        self.assertEqual(next_task_status(
+            "failed", 1, 3, action="submit"), "failed")
+        self.assertEqual(next_task_status(
+            "failed", 1, 3, retry_stage="verify"), "failed")
         self.assertEqual(run_result_status("succeeded"), ("ended", "succeeded"))
         self.assertEqual(run_result_status("needs_human"), ("ended", "needs_human"))
         self.assertEqual(run_result_status("cancelled"), ("cancelled", "cancelled"))
         self.assertEqual(run_result_status("failed"), ("failed", "failed"))
+
+    async def _prepare_retry_task(self):
+        async with AsyncSessionLocal() as session:
+            task = await session.scalar(select(WorkTask).where(
+                WorkTask.task_id == self.task_id))
+            task.max_attempts = 3
+            task.source_ref = {"action": "run"}
+            workspace = await session.scalar(select(WorkWorkspace).where(
+                WorkWorkspace.workspace_id == self.workspace_id))
+            workspace.project_date = "2030-01-01"
+            workspace.project_name = "retry-project"
+            await session.commit()
+
+    async def _wait_task(self, statuses: tuple[str, ...], timeout: float = 5.0):
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while loop.time() < deadline:
+            task = await self._task_row()
+            if task is not None and task.status in statuses:
+                return task
+            await asyncio.sleep(0.05)
+        return await self._task_row()
+
+    async def _runs(self):
+        async with AsyncSessionLocal() as session:
+            return (await session.scalars(
+                select(WorkRun).where(WorkRun.task_id == self.task_id)
+                .order_by(WorkRun.attempt_no)
+            )).all()
+
+    async def test_verify_stage_retries_only_cva_then_completes(self):
+        await self._prepare_retry_task()
+        calls: list[dict] = []
+
+        async def runner(payload):
+            calls.append(payload)
+            if len(calls) == 1:
+                raise WorkerStageError("verify", RuntimeError("400 bad request"))
+            return {"status": "succeeded",
+                    "reports": [{"kind": "summary", "content_md": "ok"}]}
+
+        sup = WorkSupervisor(runner=runner)
+        self.sup = sup
+        self.assertTrue(await sup.start(recover_on_start=False))
+        ack = await sup.submit_task(self.task_id, wait_started=2.0)
+        self.assertTrue(ack["accepted"], ack)
+        task = await self._wait_task(("completed", "failed"))
+        self.assertEqual(task.status, "completed")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0]["pipeline"], ["dev", "verify"])
+        self.assertEqual(calls[1]["pipeline"], ["verify"])
+        self.assertEqual(calls[1]["retry_stage"], "verify")
+        self.assertTrue(calls[1]["retry_hint"])
+        self.assertNotIn("retry_stage", task.source_ref or {})
+        runs = await self._runs()
+        self.assertEqual(len(runs), 2)
+        self.assertEqual(runs[0].outcome, "failed")
+        self.assertEqual(runs[0].error.get("stage"), "verify")
+        self.assertEqual(runs[1].outcome, "succeeded")
+
+    async def test_verify_stage_retry_is_one_shot(self):
+        await self._prepare_retry_task()
+        calls: list[dict] = []
+
+        async def runner(payload):
+            calls.append(payload)
+            if len(calls) == 1:
+                raise WorkerStageError("verify", RuntimeError("400 bad request"))
+            return {"status": "failed",
+                    "error": {"reason": "verification_failed"}}
+
+        sup = WorkSupervisor(runner=runner)
+        self.sup = sup
+        self.assertTrue(await sup.start(recover_on_start=False))
+        ack = await sup.submit_task(self.task_id, wait_started=2.0)
+        self.assertTrue(ack["accepted"], ack)
+        task = await self._wait_task(("completed", "failed"))
+        self.assertEqual(task.status, "failed")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1]["pipeline"], ["verify"])
+        self.assertNotIn("retry_stage", task.source_ref or {})
+        self.assertEqual(len(await self._runs()), 2)
+
+    async def test_dev_stage_failure_restarts_full_pipeline(self):
+        await self._prepare_retry_task()
+        calls: list[dict] = []
+
+        async def runner(payload):
+            calls.append(payload)
+            if len(calls) == 1:
+                raise WorkerStageError("dev", RuntimeError("boom"))
+            return {"status": "succeeded",
+                    "reports": [{"kind": "summary", "content_md": "ok"}]}
+
+        sup = WorkSupervisor(runner=runner)
+        self.sup = sup
+        self.assertTrue(await sup.start(recover_on_start=False))
+        ack = await sup.submit_task(self.task_id, wait_started=2.0)
+        self.assertTrue(ack["accepted"], ack)
+        task = await self._wait_task(("completed", "failed"))
+        self.assertEqual(task.status, "completed")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1]["pipeline"], ["dev", "verify"])
+        self.assertNotIn("retry_stage", calls[1])
+        self.assertNotIn("retry_stage", task.source_ref or {})
 
 
 if __name__ == "__main__":

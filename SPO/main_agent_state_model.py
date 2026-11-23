@@ -109,6 +109,8 @@ class AgentDevelopInputState(TypedDict):
     project_check: NotRequired[dict[str, Any]]
     error_msg: NotRequired[str]
     human_suggestion: NotRequired[str]
+    # 节点级自动重试：上一轮异常 + 操作要求，拼进下一次输入
+    retry_hint: NotRequired[str]
     repair_num: NotRequired[int]
     is_submit: NotRequired[bool]
     is_ops: NotRequired[bool]
@@ -199,6 +201,8 @@ class CodeVerifyAgentInputState(TypedDict):
     project_name: str
     date: str
     original_task_list: list[str]
+    # 节点级自动重试 / supervisor verify-only 重试的提示
+    retry_hint: NotRequired[str]
     repair_num: NotRequired[int]
     is_repair: NotRequired[bool]
     deep_task_id: NotRequired[str]

@@ -15,6 +15,7 @@ from langgraph.types import Command, Send
 
 from SPO.main_agent_state_model import AgentDevelopInputState, MainStateContext, CodeVerifyAgentInputState, \
     DevelopGraphErrorState, AllocateErrorInfo, content_text, WorkEndState
+from Tasks.monitor_private_graph_chunk import stream_agent_events
 from Tasks.project_registry import admin_id_of, project_registry
 from Tasks.work_threads import dev_thread_id
 from Tools.app_name import validate_app_name
@@ -142,6 +143,10 @@ async def big_data_develop_code_agent(
             f"项目目录状态：exists={bool(check.get('exists'))}，"
             f"has_code={bool(check.get('has_code'))}。\n{handle_msg.content}"
         ))
+    if retry_hint := str(state.get("retry_hint") or "").strip():
+        handle_msg = HumanMessage(content=(
+            f"{handle_msg.content}\n\n[系统自动重试提示]\n{retry_hint}"
+        ))
     in_state = {
         "messages": [handle_msg],
         "project_name": state.get("project_name") or str(uuid4()),
@@ -200,7 +205,8 @@ async def big_data_develop_code_agent(
             logger.warning("读取 dev thread 失败：%s: %s",
                            type(exc).__name__, exc)
 
-    result = await code_develop_agent.ainvoke(
+    result, interrupts = await stream_agent_events(
+        code_develop_agent,
         Command(resume=resume_answer) if resume else cast("InputT", in_state),
         config={
             "configurable": {"thread_id": checkpoint_thread},
@@ -217,7 +223,11 @@ async def big_data_develop_code_agent(
                 date=date,
             )
         ),
+        thread_id=thread_id,
+        agent="data_develop",
     )
+    if interrupts:
+        result = {**result, "__interrupt__": interrupts}
     if result.get("__interrupt__"):
         return {"__interrupt__": result["__interrupt__"]}
     new_messages = (result.get("messages") or [])[prior_count:]

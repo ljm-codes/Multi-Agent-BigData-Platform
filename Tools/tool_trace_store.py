@@ -177,16 +177,21 @@ class ToolTraceStore:
         return trace
 
     # ---------- consumer ----------
-    async def list(self, thread_id: str, *, limit: int = 100, offset: int = 0) -> list[dict[str, Any]]:
+    async def list(
+            self, thread_id: str, *, limit: int = 100, offset: int = 0,
+            agent: str | None = None,
+    ) -> list[dict[str, Any]]:
         limit = max(1, min(int(limit), 500))
         offset = max(0, int(offset))
         if self._db_enabled:
             try:
                 async with AsyncSessionLocal() as session:
+                    stmt = select(ToolTraceInfo).where(
+                        ToolTraceInfo.thread_id == thread_id)
+                    if agent:
+                        stmt = stmt.where(ToolTraceInfo.agent == agent)
                     stmt = (
-                        select(ToolTraceInfo)
-                        .where(ToolTraceInfo.thread_id == thread_id)
-                        .order_by(ToolTraceInfo.started_at.desc())
+                        stmt.order_by(ToolTraceInfo.started_at.desc())
                         .limit(limit)
                         .offset(offset)
                     )
@@ -195,8 +200,10 @@ class ToolTraceStore:
             except Exception as exc:  # noqa: BLE001
                 self._log_db_error(exc)
 
-        items = [t for t in self._active.values() if t.thread_id == thread_id]
-        items.extend(t for t in reversed(self._fallback) if t.thread_id == thread_id)
+        items = [t for t in self._active.values()
+                 if t.thread_id == thread_id and (not agent or t.agent == agent)]
+        items.extend(t for t in reversed(self._fallback)
+                     if t.thread_id == thread_id and (not agent or t.agent == agent))
         return [t.to_dict() for t in items[offset:offset + limit]]
 
     async def cleanup(self, days: int = _RETENTION_DAYS) -> int:

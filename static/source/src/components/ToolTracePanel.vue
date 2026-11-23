@@ -10,6 +10,7 @@ const props = defineProps({
 
 const open = ref(props.defaultOpen)
 const rawMode = ref({})
+const rawOutputMode = ref({})
 const copied = ref('')
 
 const runningCount = computed(() => props.traces.filter((t) => t.status === 'running').length)
@@ -39,6 +40,59 @@ function pretty(value) {
 function duration(trace) {
   if (trace.duration_ms == null) return '…'
   return `${trace.duration_ms}ms`
+}
+
+/** run_shallow/run_deep 返回的是整包用例 JSON：只展示失败项或成功信号 */
+function verificationSummary(trace) {
+  const tool = String(trace?.tool || '').replace(/\s+/g, '_')
+  if (!['run_shallow', 'run_deep'].includes(tool)) return ''
+  const raw = String(trace?.output || '')
+  if (!raw.trim() || trace?.output_truncated) return ''
+  let parsed
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    return ''
+  }
+  const container = parsed?.update || parsed
+  const stage = container?.shallow_result || container?.deep_result || container
+  const items = Array.isArray(stage?.result) ? stage.result : []
+  if (!items.length) return ''
+  const failed = items.filter((item) => ['failed', 'error'].includes(item.status))
+  const passed = items.filter((item) => item.status === 'passed').length
+  const lines = [`${stage?.status || 'completed'} · 共 ${items.length}，通过 ${passed}，失败 ${failed.length}`]
+  for (const item of failed.slice(0, 10)) {
+    const name = item.name || item.classname || '未命名用例'
+    lines.push(`✗ ${name}${item.message ? `：${item.message}` : ''}`)
+  }
+  if (failed.length > 10) lines.push(`…还有 ${failed.length - 10} 个失败`)
+  if (!failed.length) lines.push('成功信号：全部用例通过')
+  return lines.join('\n')
+}
+
+const summaries = computed(() => {
+  const out = {}
+  for (const trace of props.traces) {
+    const summary = verificationSummary(trace)
+    if (summary) out[trace.trace_id] = summary
+  }
+  return out
+})
+
+function isRawOutput(id) {
+  return Boolean(rawOutputMode.value[id])
+}
+
+function toggleRawOutput(id) {
+  rawOutputMode.value[id] = !rawOutputMode.value[id]
+}
+
+function displayOutput(trace) {
+  const summary = summaries.value[trace.trace_id]
+  if (!summary) {
+    return trace.output || (trace.status === 'running' ? '运行中…' : '（无输出）')
+  }
+  return isRawOutput(trace.trace_id) ? (trace.output || '') : summary
 }
 
 async function copyTrace(trace) {
@@ -96,6 +150,14 @@ async function copyTrace(trace) {
             <span class="muted">{{ trace.agent }} · {{ duration(trace) }}</span>
           </div>
           <div class="trace-actions">
+            <button
+                v-if="summaries[trace.trace_id]"
+                class="ghost tiny"
+                type="button"
+                @click="toggleRawOutput(trace.trace_id)"
+            >
+              {{ isRawOutput(trace.trace_id) ? '摘要' : '原文' }}
+            </button>
             <button class="ghost tiny" type="button" @click="toggleRaw(trace.trace_id)">
               {{ isRaw(trace.trace_id) ? '表格' : '原始' }}
             </button>
@@ -113,7 +175,7 @@ async function copyTrace(trace) {
 
         <div class="trace-section">
           <div class="section-label">输出</div>
-          <pre class="output">{{ trace.output || (trace.status === 'running' ? '运行中…' : '（无输出）') }}</pre>
+          <pre class="output">{{ displayOutput(trace) }}</pre>
           <p v-if="trace.output_truncated" class="muted">输出已截断</p>
           <p v-if="trace.error" class="error-text">{{ trace.error }}</p>
         </div>

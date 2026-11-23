@@ -17,6 +17,7 @@ from Tools.log_settings import LogSetting
 from load_config.config import config
 
 logger = LogSetting.create(__name__)
+connect_to_cluster = bool(config.get("app", {}).get("connect_to_cluster"))
 
 _CHECK_DONE = "DONE"
 _CHECK_ESCALATED = "ESCALATED"
@@ -219,6 +220,9 @@ async def scan_checker_proposals(
         return []
     created: list[dict[str, Any]] = []
     for check in rows:
+        if not connect_to_cluster:
+            # 防止出现当配置了不连接集群时，进行频繁进行http集群请求失败的日志噪声
+            continue
         workspace, app_name = await resolve_workspace(check)
         if workspace is None:
             continue

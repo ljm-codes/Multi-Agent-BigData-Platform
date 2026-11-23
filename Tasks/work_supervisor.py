@@ -27,6 +27,7 @@ from Tasks.work_checker import (
     pending_checker_groups, scan_checker_proposals, write_back_task,
 )
 from Tasks.work_notice import add_notice, notice_service
+from Tasks.work_retry import WorkerStageError
 from Tasks.work_threads import (
     analysis_thread_id, dev_thread_id, parse_worker_thread_id,
     summary_thread_id, verify_thread_id,
@@ -96,8 +97,16 @@ def _cancel_grace() -> int:
     return max(1, int(_cfg("cancel_grace_s", 60)))
 
 
-def next_task_status(envelope_status: str, attempt: int, max_attempts: int) -> str:
-    """信封结果 → task.status；失败且未超限回落 active，等待下一次 claim。"""
+def next_task_status(
+        envelope_status: str, attempt: int, max_attempts: int, *,
+        action: str = "run", failed_stage: str = "", retry_stage: str = "",
+) -> str:
+    """信封结果 → task.status；失败且未超限回落 active，等待下一次 claim。
+
+    - submit 失败不自动重试，避免重复提交；
+    - verify-only 的 CVA 重试只走一次，失败即止；
+    - summary 失败不重跑 dev。
+    """
     status = str(envelope_status or "failed")
     if status == "succeeded":
         return "completed"
@@ -105,6 +114,12 @@ def next_task_status(envelope_status: str, attempt: int, max_attempts: int) -> s
         return "waiting_human"
     if status == "cancelled":
         return "cancelled"
+    if action == "submit":
+        return "failed"
+    if retry_stage == "verify":
+        return "failed"
+    if failed_stage == "summary":
+        return "failed"
     return "active" if attempt < max_attempts else "failed"
 
 
@@ -1434,6 +1449,11 @@ class WorkSupervisor:
                     task.attempt = 0
                     task.finished_at = None
                     task.archived_at = None
+                    task.source_ref = {
+                        key: value
+                        for key, value in (task.source_ref or {}).items()
+                        if key not in ("retry_stage", "verify_retry_count")
+                    }
                     task.updated_at = now
                     add_notice(
                         session, task_id=task_id, admin_id=int(admin_id),
@@ -1873,9 +1893,31 @@ class WorkSupervisor:
                     })
                 # 其它取消（停机）留给下次启动的 recover 标 interrupted
                 raise
+            except WorkerStageError as exc:
+                logger.warning("worker 节点失败 stage=%s type=%s",
+                               exc.stage, exc.cause_type)
+                if await self._cancel_requested(run["run_id"]):
+                    # 用户取消在工具里以 CancelledError 冒出：按取消收尾，不能失败重试
+                    await self._finalize(claim, {
+                        "status": "cancelled",
+                        "error": {"reason": "cancel_requested"},
+                    })
+                else:
+                    await self._finalize(claim, {"status": "failed", "error": {
+                        "reason": f"{exc.cause_type}: {exc.cause}"[:2000],
+                        "stage": exc.stage,
+                        "exception_type": exc.cause_type,
+                        "transient": exc.transient,
+                    }})
             except Exception as exc:  # noqa: BLE001
-                await self._finalize(claim, {"status": "failed", "error": {
-                    "reason": f"{type(exc).__name__}: {exc}"}})
+                if await self._cancel_requested(run["run_id"]):
+                    await self._finalize(claim, {
+                        "status": "cancelled",
+                        "error": {"reason": "cancel_requested"},
+                    })
+                else:
+                    await self._finalize(claim, {"status": "failed", "error": {
+                        "reason": f"{type(exc).__name__}: {exc}"}})
         finally:
             if not paused:
                 heartbeat.cancel()
@@ -1920,27 +1962,39 @@ class WorkSupervisor:
             logger.warning("组装 run 输入失败：%s: %s", type(exc).__name__, exc)
 
         app_type = str((task.get("workspace") or {}).get("app_type") or "")
-        action = str((task.get("source_ref") or {}).get("action") or "run")
-        if action == "verify":
+        source_ref = task.get("source_ref") or {}
+        action = str(source_ref.get("action") or "run")
+        retry_stage = str(source_ref.get("retry_stage") or "")
+        if retry_stage == "verify":
+            pipeline = ["verify"]
+        elif action == "verify":
             pipeline = ["verify"]
         elif action == "submit":
             pipeline = ["submit"]
         else:
             pipeline = (["analysis", "verify"] if app_type == "spark"
                         else ["dev", "verify"])
-        return {
+        failure_brief = await self._failure_brief(str(task["task_id"]))
+        payload = {
             "mode": "attempt",
             "pipeline": pipeline,
             "task": task,
             "run_id": run["run_id"],
             "inbox": inbox,
             "reports": reports,
-            "failure_brief": await self._failure_brief(str(task["task_id"])),
+            "failure_brief": failure_brief,
             "budgets": {
                 "wall_s": int(_cfg("budget_wall_seconds", 1800)),
                 "tool_calls": int(_cfg("budget_tool_calls", 200)),
             },
         }
+        if retry_stage == "verify":
+            payload["retry_stage"] = "verify"
+            payload["retry_hint"] = (
+                failure_brief
+                or "上一次验证阶段因系统异常中断，代码未修改，请重新验证现有项目。"
+            )
+        return payload
 
     @staticmethod
     async def _pause(claim: dict[str, Any], interrupts: list[dict[str, Any]]) -> str | None:
@@ -2050,6 +2104,10 @@ class WorkSupervisor:
                     f"[上次尝试] attempt {run.attempt_no}",
                     f"失败：{reason}",
                 ]
+                if error.get("stage"):
+                    lines.append(f"失败阶段：{error['stage']}")
+                if error.get("exception_type"):
+                    lines.append(f"异常类型：{error['exception_type']}")
                 for report in reports:
                     if report.kind in ("dev", "analysis", "verify"):
                         text = str(report.content_md or "").strip()
@@ -2069,8 +2127,22 @@ class WorkSupervisor:
         max_attempts = int(claim["task"]["max_attempts"])
         envelope_status = str(envelope.get("status") or "failed")
         run_status, outcome = run_result_status(envelope_status)
-        task_status = next_task_status(envelope_status, attempt, max_attempts)
         error = envelope.get("error") if isinstance(envelope.get("error"), dict) else None
+        source_ref = claim["task"].get("source_ref") or {}
+        action = str(source_ref.get("action") or "run")
+        current_retry_stage = str(source_ref.get("retry_stage") or "")
+        failed_stage = str((error or {}).get("stage") or "")
+        task_status = next_task_status(
+            envelope_status, attempt, max_attempts,
+            action=action, failed_stage=failed_stage,
+            retry_stage=current_retry_stage,
+        )
+        next_retry_stage = "verify" if (
+            task_status == "active"
+            and failed_stage == "verify"
+            and action == "run"
+            and current_retry_stage != "verify"
+        ) else ""
         reason = ""
         if error:
             reason = str(error.get("reason") or error.get("message") or "run_failed")
@@ -2101,9 +2173,23 @@ class WorkSupervisor:
                     run.error = error or (
                         {"reason": reason or "run_failed"}
                         if outcome == "failed" else None)
-                    run.progress = {**(run.progress or {}), "phase": "finalized"}
+                    run.progress = {
+                        **(run.progress or {}),
+                        "phase": "finalized",
+                        "failure_stage": failed_stage,
+                    }
                     task.status = task_status
                     task.status_reason = reason
+                    ref = dict(task.source_ref or {})
+                    if next_retry_stage:
+                        ref["retry_stage"] = next_retry_stage
+                        ref["verify_retry_count"] = int(
+                            ref.get("verify_retry_count") or 0) + 1
+                        task.status_reason = "verify_retry_scheduled"
+                    else:
+                        ref.pop("retry_stage", None)
+                        ref.pop("verify_retry_count", None)
+                    task.source_ref = ref
                     task.updated_at = now
                     if envelope.get("headline"):
                         task.headline = str(envelope["headline"])[:2000]
