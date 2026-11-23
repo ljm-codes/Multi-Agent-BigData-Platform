@@ -70,7 +70,7 @@ from load_config.config import config, ROOT_BASE_DIR_PATH, get_model_params
 from middleware.code_verify_agent_middleware import PerceptionBackground
 from middleware.compose import chain_model_call_wrappers, ComposedModelResult, run_before_model, \
     chain_tool_call_wrappers
-from middleware.tool_call_guard import repair_missing_tool_messages
+from middleware.tool_call_guard import repair_missing_tool_messages, ToolCallHistoryGuard
 from middleware.tool_trace_middleware import ToolTraceMiddleware
 
 model_config = config.get("model")
@@ -118,6 +118,7 @@ code_verify_agent_tools = get_tools(CVA)
 verify_agent_middleware = [
     PerceptionBackground(background_broker),
     ToolTraceMiddleware("code_verify"),
+    ToolCallHistoryGuard("code_verify"),
 ]
 verify_agent_chain = chain_model_call_wrappers(verify_agent_middleware)
 
@@ -1341,15 +1342,29 @@ def _verify_input_handler(state: CodeVerifyAgentInputState) -> CodeVerifyAgentMa
     p_name = state.get("project_name")
     tasks_str = "\n".join(task_list)
     background_msg = state.get("background_msg")
+    retry_hint = str(state.get("retry_hint") or "").strip()
     if background_msg:
         # 后台回流必须以调度 Agent 身份出现，否则 CVA 会把它当成自己上一轮的话去续写
         msg = f"[调度Agent → 验证Agent] 后台深层任务已回传。\n{background_msg}"
+        if retry_hint:
+            msg = f"{msg}\n\n[系统自动重试提示]\n{retry_hint}"
+    elif code_source == "system_retry":
+        # supervisor 的 CVA-only 重试：同工作区、只验证，不允许改代码/提交
+        msg = (
+            "这是对现有项目的自动重试验证：上一次验证因系统/模型异常中断，"
+            "代码没有改动。不要要求重写代码，不要提交；"
+            "先用 get_project_list 核对现有文件，再继续验证。\n"
+            f"原始任务列表：\n{tasks_str}\n"
+            f"上次失败信息：\n{retry_hint or '（无）'}"
+        )
     else:
         msg = f"""
         代码编写者：{code_source}，已经完成了对应的{app_type}任务，原始的任务列表如下：
         {tasks_str}
         他最后的回复为：{state.get("source_msg")}
         """
+        if retry_hint:
+            msg = f"{msg}\n\n[系统自动重试提示]\n{retry_hint}"
     code_verify_agent_main_state = CodeVerifyAgentMainState(
         messages=[HumanMessage(content=msg)],
         date=date,
@@ -1449,9 +1464,13 @@ async def _verify_agent_chat(state: CodeVerifyAgentMainState, runtime: Runtime) 
     else:
         verify_result = ComposedModelResult(model_response=await verify_execute(verify_request))
 
+    # middleware（ToolCallHistoryGuard）可能补 ToolMessage；这些修复必须排在
+    # 本次模型响应之前，且不能被后面的 **update 覆盖掉模型响应。
+    middleware_update = dict(verify_agent_update or {})
+    middleware_messages = list(middleware_update.pop("messages", []) or [])
     commands: list[Command] = [Command(update={
-        "messages": verify_result.model_response.result,
-        **verify_agent_update,
+        "messages": [*middleware_messages, *verify_result.model_response.result],
+        **middleware_update,
         # 全程累加：每次 ver_chat 的调用量都并入 state，最终由 ver_end 一次性回传父图
         "usage_metadata": merge_raw_usage(state.get("usage_metadata"), *round_usages),
     })]
@@ -1619,6 +1638,7 @@ def _cva_action_updates(state: CodeVerifyAgentMainState) -> dict[str, Any]:
     processed = set(state.get("processed_action_tool_ids") or [])
     update: dict[str, Any] = {}
     new_processed: list[str] = []
+    compact: list[tuple[ToolMessage, str]] = []
     for msg in reversed(state.get("messages") or []):
         if not isinstance(msg, ToolMessage) or msg.name not in _CVA_ACTION_TOOLS:
             continue
@@ -1634,8 +1654,24 @@ def _cva_action_updates(state: CodeVerifyAgentMainState) -> dict[str, Any]:
             update["__parent_goto__"] = payload.get("goto") or "work_end"
         else:
             update.update(payload.get("update") or {})
+        # update 已经并入 state；模型只需要 content 摘要，不读整包 JSON
+        content = str(payload.get("content") or "").strip()
+        if content:
+            compact.append((msg, content))
     if new_processed:
         update["processed_action_tool_ids"] = sorted(processed | set(new_processed))
+    if compact:
+        compact.reverse()
+        messages: list[Any] = []
+        for msg, content in compact:
+            messages.append(RemoveMessage(id=msg.id))
+            messages.append(ToolMessage(
+                content=content,
+                name=msg.name,
+                tool_call_id=msg.tool_call_id,
+                id=f"cva-summary-{msg.tool_call_id}",
+            ))
+        update["messages"] = messages
     return update
 
 

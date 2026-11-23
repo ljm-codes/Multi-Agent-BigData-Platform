@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Any, Literal
 
 from langchain_core.tools import tool
-from langgraph.prebuilt import ToolRuntime
 from Tools.registry import AgentToolRuntime
 from langgraph.types import Command
 from pydantic import BaseModel, Field
@@ -929,10 +928,31 @@ def _action_payload(update: dict[str, Any], content: str, parent: bool = False) 
 
 
 def _outcome_text(outcome: Any, limit: int = 20000) -> str:
+    """只给模型成功/失败结论；失败用例带断言信息，不返回时间/returncode/报告路径等噪声。"""
     status = getattr(outcome, "status", None) or (outcome.get("status") if isinstance(outcome, dict) else None)
     result = getattr(outcome, "result", None)
     if result is None and isinstance(outcome, dict):
         result = outcome.get("result")
+    if isinstance(result, list):
+        items = [item for item in result if isinstance(item, dict)]
+        failed = [item for item in items if item.get("status") in ("failed", "error")]
+        passed = [item for item in items if item.get("status") == "passed"]
+        lines = [f"状态：{status or 'unknown'}；共 {len(items)}，通过 {len(passed)}，失败 {len(failed)}"]
+        if passed:
+            names = [str(item.get("name") or item.get("classname") or "未命名用例") for item in passed]
+            lines.append("通过：" + "、".join(names[:20]) + ("…" if len(names) > 20 else ""))
+        for item in failed[:20]:
+            name = str(item.get("name") or item.get("classname") or "未命名用例")
+            message = str(item.get("message") or "").strip()
+            lines.append(f"✗ {name}" + (f"：{message}" if message else ""))
+        if len(failed) > 20:
+            lines.append(f"…还有 {len(failed) - 20} 个失败")
+        if items and not failed:
+            lines.append("成功信号：全部用例通过")
+        if not items:
+            text = json.dumps(_jsonable(result), ensure_ascii=False, default=str)
+            lines.append(f"结果：{text[:limit]}")
+        return "\n".join(lines)
     text = json.dumps(_jsonable(result), ensure_ascii=False, default=str)
     return f"状态：{status or 'unknown'}；结果：{text[:limit]}"
 
