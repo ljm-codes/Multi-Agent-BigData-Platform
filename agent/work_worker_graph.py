@@ -211,6 +211,23 @@ def start_node(state: WorkWorkerState) -> dict[str, Any]:
     }
 
 
+def _copy_source_fields(state: WorkWorkerState, target: dict[str, Any]) -> None:
+    """把 checker/ops 已解析的定位信息交给 DAA/DDA；不要只留 goal 文本。"""
+    ref = (state.get("task") or {}).get("source_ref") or {}
+    if not isinstance(ref, dict):
+        return
+    for key in ("app_name", "source_dir", "source_type", "check_type",
+                "check_describe", "check_data", "error_describe", "suggest"):
+        value = ref.get(key)
+        if value not in (None, "", {}, []):
+            target[key] = value
+    repair_list = ref.get("task_list")
+    if repair_list not in (None, "", [], {}):
+        target["task_list_ops"] = repair_list
+    if ref:
+        target["source_ref"] = ref
+
+
 async def dev_node(state: WorkWorkerState, runtime: Runtime) -> dict[str, Any]:
     if state.get("app_type") == "spark":
         # 路由错误保护：Spark 必须走 analysis 节点
@@ -233,6 +250,7 @@ async def dev_node(state: WorkWorkerState, runtime: Runtime) -> dict[str, Any]:
         "run_id": state.get("run_id"),
         "attempt_no": state.get("attempt_no"),
     }
+    _copy_source_fields(state, dev_input)
     if state.get("human_suggestion"):
         dev_input["human_suggestion"] = state["human_suggestion"]
     if state.get("repair_num"):
@@ -304,6 +322,7 @@ async def analysis_node(state: WorkWorkerState, runtime: Runtime) -> dict[str, A
         "run_id": state.get("run_id"),
         "attempt_no": state.get("attempt_no"),
     }
+    _copy_source_fields(state, analysis_input)
     if state.get("analysis_error"):
         analysis_input["error_msg"] = state["analysis_error"]
     elif state.get("worker_repair"):

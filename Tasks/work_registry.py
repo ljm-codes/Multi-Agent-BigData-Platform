@@ -26,7 +26,6 @@ def architecture_enabled() -> bool:
 
 
 _MAX_TITLE = 128
-_MAX_DESC = 1000
 _MAX_SUMMARY = 1500
 _MAX_LIMIT = 20
 
@@ -39,6 +38,11 @@ def _now() -> datetime:
 
 def _clip(value: Any, limit: int) -> str:
     return str(value or "").strip()[:limit]
+
+
+def _text(value: Any) -> str:
+    """TEXT 字段不做长度截断；只去首尾空白。任务目标/验收/约束走这里。"""
+    return str(value or "").strip()
 
 
 def _ws_dict(row: WorkWorkspace) -> dict[str, Any]:
@@ -130,7 +134,7 @@ class WorkRegistry:
                     admin_id=int(admin_id),
                     app_type=app_type,
                     title=_clip(title, _MAX_TITLE) or "未命名项目",
-                    description=_clip(description, _MAX_DESC),
+                    description=_text(description),
                     status="active",
                     verify_status="unknown",
                     summary="",
@@ -143,9 +147,9 @@ class WorkRegistry:
                     workspace_id=workspace_id,
                     admin_id=int(admin_id),
                     title=workspace.title,
-                    goal=_clip(goal if goal is not None else workspace.description, _MAX_DESC),
-                    constraints=_clip(constraints, _MAX_DESC),
-                    acceptance=_clip(acceptance, _MAX_DESC),
+                    goal=_text(goal if goal is not None else workspace.description),
+                    constraints=_text(constraints),
+                    acceptance=_text(acceptance),
                     status="active",
                     status_reason="",
                     headline="",
@@ -204,9 +208,9 @@ class WorkRegistry:
                     workspace_id=workspace_id,
                     admin_id=int(admin_id),
                     title=_clip(title, _MAX_TITLE) or "未命名任务",
-                    goal=_clip(goal, _MAX_DESC),
-                    constraints=_clip(constraints, _MAX_DESC),
-                    acceptance=_clip(acceptance, _MAX_DESC),
+                    goal=_text(goal),
+                    constraints=_text(constraints),
+                    acceptance=_text(acceptance),
                     status=status,
                     status_reason="",
                     headline="",
@@ -389,7 +393,7 @@ class WorkRegistry:
                 if title is not None and title.strip():
                     row.title = _clip(title, _MAX_TITLE)
                 if description is not None and description.strip():
-                    row.description = _clip(description, _MAX_DESC)
+                    row.description = _text(description)
                 if summary is not None and summary.strip():
                     row.summary = _clip(summary, _MAX_SUMMARY)
                 row.updated_at = _now()

@@ -1,0 +1,37 @@
+# 测试用冻结答复卡。
+# 带 TODO 的条目不能直接用于正式跑；确认台遇到 TODO 会拒绝发送。
+# 只回答任务书/数据/输出里已有的信息，不给实现方案。
+
+scenarios:
+  spark_skew:
+    gates:
+      verify_manual:
+        answer: { pass: true }
+      submit:
+        # 任务板选项是“提交/取消”，supervisor 也按这两个值解析。
+        # 只有修复并通过验收后，正式跑才把这里改成“提交”。
+        answer: "取消"
+      retry:
+        answer: "停止"
+      loop_escalation:
+        answer: "停止"
+      proposal:
+        answer: "批准"
+
+    info:
+      - match: ["哪张表", "范围", "数据源", "表", "Hive", "fireflymall"]
+        answer: "不是 Hive 表。本次作业的输入是项目里的固定 CSV：hdfs://node1:8020/app/acceptance/spark_skew/input/spark_skew_20261127_2015.csv，列 key,value，整个文件就是本次范围；不要用 fireflymall.userbehaviordata。"
+      - match: ["操作", "聚合", "口径", "倾斜发生在", "输出什么"]
+        answer: "按 key 对 value 求和，输出每个 key 的 total；修复方式你自己决定，保持输出数值和格式不变。"
+      - match: ["输入", "路径", "input", "数据在哪"]
+        answer: "输入是 hdfs://node1:8020/app/acceptance/spark_skew/input/spark_skew_20261127_2015.csv，列 key,value。"
+      - match: ["输出", "output", "写到哪"]
+        answer: "输出写到 hdfs://node1:8020/app/acceptance/spark_skew/output/spark_skew_20261127_2015，每行 key,total；不要写 Hive，不要覆盖业务表。"
+      - match: ["字段", "schema", "结构", "列"]
+        answer: "输入列 key,value；输出列 key,total。"
+      - match: ["应用名", "app_name", "作业名"]
+        answer: "应用名保持 spark_skew_20261127_2015，不要改。"
+      - match: ["提交", "上集群", "允许提交"]
+        answer: "等验证通过后再提交，由我来确认。"
+      - match: ["怎么修", "实现", "加盐", "方案"]
+        answer: "你自己决定实现方式，只要作业能稳定跑完、结果正确。"

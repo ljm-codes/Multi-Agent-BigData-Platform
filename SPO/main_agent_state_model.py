@@ -115,6 +115,17 @@ class AgentDevelopInputState(TypedDict):
     is_submit: NotRequired[bool]
     is_ops: NotRequired[bool]
     ops_handover: NotRequired[OpsHandoverState]
+    # checker/ops 已解析的定位信息，worker 要原样交给 DAA/DDA，别让它自己猜数据源
+    source_ref: NotRequired[dict[str, Any]]
+    app_name: NotRequired[str]
+    source_dir: NotRequired[str]
+    source_type: NotRequired[str]
+    check_type: NotRequired[str]
+    check_describe: NotRequired[str]
+    check_data: NotRequired[dict[str, Any]]
+    error_describe: NotRequired[str]
+    suggest: NotRequired[str]
+    task_list_ops: NotRequired[list[str]]
 
 
 class AllocateErrorInfo(TypedDict):

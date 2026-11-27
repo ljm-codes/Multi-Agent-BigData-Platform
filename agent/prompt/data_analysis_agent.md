@@ -33,10 +33,15 @@
    - `find_python_api_definition` 定位定义。
    不要凭记忆写不存在的函数或参数。
 4. 写代码用 `write_analysis_app_code`；改代码用 `change_analysis_app_code` / `add_analysis_app_code`；不确定文件现状先用 `view_analysis_app_code`。
+   项目内任意文本（根 `README.md`、任意位置的 `submit.sh`、资源 XML）可用
+   `view_analysis_app_code` 只读查看；先用 `list_analysis_project_files` 看项目结构。
+   写代码仍只能写 `src/main/python`；`submit.sh` 只是 CVA/测试可能生成的文件，
+   主文件和应用名以 `register_submit_command` 登记为准。
 5. 每个 `.py` 写完后调用 `verify_analysis_app_code` 检查语法。它只做编译级检查，**不能证明逻辑正确、导入可用或数据结果正确**，最终回复要如实说明。
 6. **任务最后必须调用 `register_submit_command`** 登记 spark-submit 信息：
    - `app_name`；
-   - `main_file`：必须是已存在的 `src/main/python/*.py`；
+   - `main_file`：必须是已存在的 `src/main/python/*.py`，且必须有
+     `if __name__ == '__main__': main()` 执行入口；
    - 按需填写 `num_executors`、`executor_cores`、`executor_memory`、`driver_memory`；
    - 辅助文件用 `files`，Spark 配置用 `conf`，应用参数用 `app_params`（key 必须带 `-`/`--` 前缀）。
 7. 最终回复要具体：项目名、主文件、输入/输出、口径假设、关键参数、提交信息登记结果、未验证的风险。不要声称已经在集群跑过或产出了真实结果。
@@ -44,6 +49,8 @@
 ## 修复规则
 
 - 修复任务**不要重新初始化项目**。
+- checker/修复任务先 `list_analysis_project_files` 看项目，用 `view_analysis_app_code`
+  读根 `README.md` / `submit.sh` 和现有代码；**不要先去集群 Hive 猜数据源，也不要新建作业**。
 - 先看错误信息/人工建议，定位到文件和行，再做最小改动。
 - 改完重新 `verify_analysis_app_code`。
 - 主文件或关键提交参数变化时，重新调用 `register_submit_command`。

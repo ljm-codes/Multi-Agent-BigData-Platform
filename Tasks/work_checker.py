@@ -10,7 +10,7 @@ import requests
 from sqlalchemy import and_, select, update
 
 from SPO.postgresql_model import AppFileIndex, CheckLog
-from SPO.work_model import WorkGate, WorkTask, WorkWorkspace
+from SPO.work_model import WorkGate, WorkSubmit, WorkTask, WorkWorkspace
 from Tasks.work_notice import add_notice
 from Tools.db import AsyncSessionLocal
 from Tools.log_settings import LogSetting
@@ -80,11 +80,58 @@ def _creation_policy(workspace: WorkWorkspace) -> str:
     return policy if policy in ("auto", "ask_first") else "ask_first"
 
 
-def _task_fields(check: CheckLog, app_name: str) -> tuple[str, str, str]:
+async def _source_ref_for(
+        session, check: CheckLog, app_name: str, workspace: WorkWorkspace,
+) -> dict[str, Any]:
+    """把 ops/checker 已有的定位信息一次性交给 worker/DAA。"""
+    error_describe = check.check_describe or check.error_type or ""
+    ref: dict[str, Any] = {
+        "checker_log_id": check.id,
+        "app_id": check.app_id,
+        "app_name": app_name,
+        "check_type": check.check_type,
+        "error_type": check.error_type,
+        "check_describe": check.check_describe or "",
+        "check_data": check.check_data or {},
+        "error_describe": error_describe,
+        # 新路径没跑 ops-Agent 诊断；先给确定性兜底，DAA 仍要读源码定位
+        "suggest": ("按检查证据修复现有项目；先读项目根 README.md / submit.sh "
+                    "和源码，再决定方案；不要先新建 Hive 作业。"),
+        "task_list": [
+            f"修复 {check.check_type}: {error_describe}",
+            "核对项目源码/提交命令/输出，定位问题文件与方法",
+            "修复后重新验证并提交",
+        ],
+        "project_name": workspace.project_name or "",
+        "project_date": workspace.project_date or "",
+    }
+    if app_name:
+        idx = await session.scalar(
+            select(AppFileIndex).where(and_(
+                AppFileIndex.app_type == str(check.app_type or "").upper(),
+                AppFileIndex.app_name == app_name,
+            )).order_by(AppFileIndex.update_time.desc()).limit(1))
+        if idx is not None:
+            ref["source_type"] = idx.source_type
+            ref["source_dir"] = idx.source_dir
+            ref["commit_cmd"] = idx.commit_cmd
+    return ref
+
+
+def _task_fields(
+        check: CheckLog, app_name: str, workspace: WorkWorkspace,
+) -> tuple[str, str, str]:
     title = f"{check.check_type}: {app_name or check.app_id}"[:128]
     goal = (check.check_describe or check.error_type or
             f"处理应用 {check.app_id} 的 {check.check_type} 异常")
-    acceptance = f"修复后 {check.check_type} 不再报错"
+    project_name = str(getattr(workspace, "project_name", "") or "")
+    project_date = str(getattr(workspace, "project_date", "") or "")
+    if project_name:
+        goal = (f"{goal}\n现有项目：{project_name}（{project_date or '日期未知'}）。"
+                "先读项目根 README.md / submit.sh 和现有代码，再决定数据源；"
+                "不要先新建 Hive 作业。")
+    acceptance = (f"修复后 {check.check_type} 不再报错；"
+                  "修复版提交成功后才算完成")
     return title, str(goal)[:1000], acceptance
 
 
@@ -112,7 +159,7 @@ async def _create_task_for_check(
                     WorkWorkspace.workspace_id == workspace_id))
                 if workspace is None or workspace.status != "active":
                     return None
-                title, goal, acceptance = _task_fields(check, app_name)
+                title, goal, acceptance = _task_fields(check, app_name, workspace)
                 status = "active" if active else "proposed"
                 task = WorkTask(
                     task_id=str(uuid.uuid4()),
@@ -130,13 +177,8 @@ async def _create_task_for_check(
                     priority=0,
                     pin_next=False,
                     source="checker",
-                    source_ref={
-                        "checker_log_id": check.id,
-                        "app_id": check.app_id,
-                        "app_name": app_name,
-                        "check_type": check.check_type,
-                        "error_type": check.error_type,
-                    },
+                    source_ref=await _source_ref_for(
+                        session, check, app_name, workspace),
                     origin_thread_id=None,
                     enqueued_at=now,
                     created_at=now,
@@ -279,7 +321,8 @@ async def assign_check(
                     )
                     session.add(workspace)
                     await session.flush()
-                title, goal, acceptance = _task_fields(check, "")
+                app_name = await asyncio.to_thread(_yarn_app_name, check.app_id)
+                title, goal, acceptance = _task_fields(check, app_name, workspace)
                 task = WorkTask(
                     task_id=str(uuid.uuid4()),
                     workspace_id=workspace.workspace_id,
@@ -288,12 +331,8 @@ async def assign_check(
                     status="active", status_reason="", headline="",
                     attempt=0, max_attempts=int(_cfg("max_attempts", 3)),
                     priority=0, pin_next=False, source="checker",
-                    source_ref={
-                        "checker_log_id": check.id,
-                        "app_id": check.app_id,
-                        "check_type": check.check_type,
-                        "error_type": check.error_type,
-                    },
+                    source_ref=await _source_ref_for(
+                        session, check, app_name, workspace),
                     origin_thread_id=None,
                     enqueued_at=now, created_at=now, updated_at=now,
                 )
@@ -319,15 +358,57 @@ async def assign_check(
         return {"ok": False, "reason": "assign_failed"}
 
 
+def _submit_ok(result: Any) -> bool:
+    """提交结果是否成功；空结果/error 都不算。"""
+    if not isinstance(result, dict) or not result:
+        return False
+    return str(result.get("type") or "").lower() != "error"
+
+
+async def _has_successful_submit(session, workspace_id: str) -> bool:
+    """该工作区是否已有成功提交记录。"""
+    rows = (await session.scalars(
+        select(WorkSubmit).where(WorkSubmit.workspace_id == workspace_id)
+        .order_by(WorkSubmit.created_at.desc()).limit(20)
+    )).all()
+    return any(_submit_ok(row.result) for row in rows)
+
+
+async def mark_checks_done_for_submit(session, workspace_id: str) -> int:
+    """提交成功后，把该工作区仍 PENDING 的 checker 标 DONE。"""
+    result = await session.execute(
+        update(CheckLog).where(and_(
+            CheckLog.workspace_id == workspace_id,
+            CheckLog.status == "PENDING",
+            CheckLog.is_solved.is_(False),
+        )).values(
+            status=_CHECK_DONE,
+            is_solved=True,
+            update_time=_now(),
+        )
+    )
+    return int(result.rowcount or 0)
+
+
 async def write_back_task(session, task: WorkTask) -> None:
-    """任务终态回写 checker_log：成功 DONE，失败/取消 ESCALATED。"""
+    """任务终态回写 checker_log。
+
+    完成不等于已修复：completed 还要该工作区有成功提交，才标 DONE；
+    没有提交就保留 PENDING，等 submit 成功后再由 mark_checks_done_for_submit 收口。
+    失败/取消仍标 ESCALATED。
+    """
     if task.source != "checker":
         return
     ref = task.source_ref or {}
     check_id = ref.get("checker_log_id")
     if not check_id:
         return
-    done = task.status == "completed"
+    if task.status == "completed":
+        if not await _has_successful_submit(session, task.workspace_id):
+            return
+        done = True
+    else:
+        done = False
     await session.execute(
         update(CheckLog).where(CheckLog.id == int(check_id)).values(
             status=_CHECK_DONE if done else _CHECK_ESCALATED,

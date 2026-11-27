@@ -9,6 +9,7 @@ import ast
 import asyncio
 import json
 import os
+import re
 import shutil
 import time
 import tokenize
@@ -81,6 +82,10 @@ _BINARY_SUFFIXES = {
     ".png", ".jpg", ".jpeg", ".gif", ".pdf", ".db", ".sqlite",
 }
 _CODE_DIR = "src/main/python"
+_LIST_SKIP_DIRS = {"target", ".git", ".idea", "__pycache__",
+                   "node_modules", ".venv", "venv"}
+_TEXT_SUFFIXES = {".py", ".xml", ".md", ".properties", ".yaml", ".yml",
+                  ".json", ".txt", ".sql", ".sh", ".conf"}
 
 logger = LogSetting.create(__name__)
 
@@ -118,6 +123,22 @@ def _app_file(project_path: Path, file_path: str) -> Path | str:
         return f"file_path 必须落在项目内的 {_CODE_DIR} 目录下（收到的是 {file_path}）"
     if target.suffix.lower() in _BINARY_SUFFIXES:
         return f"不允许写入二进制文件（{target.suffix}），本工具只写文本文件"
+    return target
+
+
+def _project_file(project_path: Path, file_path: str) -> Path | str:
+    """只读工具用：允许项目内任意文本文件，禁止绝对路径/越界/隐藏/二进制。"""
+    rel = Path(file_path.strip())
+    if not file_path.strip() or rel.is_absolute() or rel.root or rel.drive:
+        return ("file_path 只能是相对项目的路径，如：README.md、submit.sh、"
+                "src/main/python/analysis.py")
+    target = (project_path / rel).resolve()
+    if not target.is_relative_to(project_path.resolve()):
+        return f"file_path 不能跳出项目目录（收到的是 {file_path}）"
+    if target.name.startswith("."):
+        return "不允许读取隐藏文件"
+    if target.suffix.lower() in _BINARY_SUFFIXES:
+        return f"不允许读取二进制文件（{target.suffix}），本工具只读文本文件"
     return target
 
 
@@ -449,23 +470,27 @@ def view_analysis_app_code(
         start_idx: int | None = None, end_idx: int | None = None
 ) -> str:
     """
-    查看文件里指定行区间的代码（带行号）
+    只读查看项目内文本文件（代码、README、submit.sh、资源 XML 均可）
     参数：
-        file_path: 相对项目的文件路径，如 src/main/python/analysis.py
+        file_path: 相对项目的文件路径，如 src/main/python/analysis.py、README.md、submit.sh
         start_idx: 起始行号（从 1 开始计数；不填表示从第 1 行开始）
         end_idx: 结束行号（从 1 开始计数，**开区间**；不填、或填成与 start_idx 相同的数，
                  都表示只看 start_idx 这一行；start_idx 也不填则看整个文件）
     返回：
-        带行号的代码；单次最多显示 400 行，超了会截断并告诉你怎么看剩下的部分
+        带行号的文本；单次最多显示 400 行，超了会截断并告诉你怎么看剩下的部分
+    注意：
+        - 只读；写代码仍只能用 write_analysis_app_code，且只能写 src/main/python
+        - 不能读项目外、隐藏文件或二进制文件
     """
     project_path = _project_path(runtime)
     if project_path is None:
         return "项目未初始化，请先调用工具 initialize_project 进行初始化"
-    app_file = _app_file(project_path, file_path)
+    app_file = _project_file(project_path, file_path)
     if isinstance(app_file, str):
         return app_file
-    if not app_file.exists():
-        return f"文件 {file_path} 不存在，请尝试相对项目的路径写法，如：src/main/python/analysis.py"
+    if not app_file.exists() or not app_file.is_file():
+        return (f"文件 {file_path} 不存在，请用相对项目路径，"
+                "如 src/main/python/analysis.py、README.md、submit.sh")
     try:
         with open(app_file, "r", encoding="utf-8", newline="") as f:
             lines = f.readlines()
@@ -492,10 +517,70 @@ def view_analysis_app_code(
     if truncated:
         e = s + MAX_VIEW_LINES
     code_lines = [f"{i}\t{lines[i - 1].rstrip()}" for i in range(s, e)]
-    result = f"文件 {file_path} 第 [{s}, {e}) 行的代码如下：\n" + "\n".join(code_lines)
+    result = f"文件 {file_path} 第 [{s}, {e}) 行的内容如下：\n" + "\n".join(code_lines)
     if truncated:
         result += f"\n…（文件共 {total} 行，本次只显示到第 {e - 1} 行，剩下的用 start_idx / end_idx 继续看）"
     return result
+
+
+@register_tool(AGENT_NAME)
+@tool
+def list_analysis_project_files(runtime: AgentToolRuntime, sub_dir: str = "") -> str:
+    """
+    只读列出项目内已有文件（相对路径 + 行数/大小），含根目录 README.md、submit.sh 和资源文件
+    参数：
+        sub_dir: 可选，项目内相对子目录，如 src/main/python；不填列整个项目
+    返回：
+        排序后的文件列表；超过 400 条或 20000 字符会截断并提示
+    注意：
+        - 只读，不创建/修改文件
+        - 写代码仍只能用 write_analysis_app_code，且只能写 src/main/python
+    """
+    project_path = _project_path(runtime)
+    if project_path is None:
+        return "项目未初始化，请先调用工具 initialize_project 进行初始化"
+    base = project_path.resolve()
+    raw_sub = (sub_dir or "").strip()
+    if raw_sub:
+        target = _project_file(project_path, raw_sub)
+        if isinstance(target, str):
+            return target
+        if not target.exists():
+            return f"目录 {raw_sub} 不存在"
+        if not target.is_dir():
+            return f"{raw_sub} 不是目录"
+        base = target
+    try:
+        files = sorted(
+            (f for f in base.rglob("*") if f.is_file()
+             and not any(part in _LIST_SKIP_DIRS or part.startswith(".")
+                         for part in f.relative_to(project_path.resolve()).parts[:-1])),
+            key=lambda f: f.relative_to(project_path.resolve()).as_posix(),
+        )
+    except OSError as e:  # noqa: BLE001
+        logger.error(f"列出项目文件失败{type(e).__name__}: {e}")
+        return f"列出项目文件失败{type(e).__name__}: {e}"
+    lines: list[str] = []
+    truncated = False
+    for f in files:
+        rel = f.relative_to(project_path.resolve()).as_posix()
+        try:
+            if f.suffix.lower() in _TEXT_SUFFIXES:
+                text = f.read_text(encoding="utf-8", errors="replace")
+                meta = f"{len(text.splitlines())} 行"
+            else:
+                meta = f"{f.stat().st_size} B"
+        except OSError:
+            meta = "读取失败"
+        lines.append(f"{rel}（{meta}）")
+        if len(lines) >= 400 or sum(len(item) + 1 for item in lines) >= 20000:
+            truncated = True
+            break
+    if not lines:
+        return f"目录 {raw_sub or '.'} 下没有文件"
+    header = (f"项目文件（共 {len(files)} 个"
+              f"{'，已截断' if truncated else ''}）：")
+    return "\n".join([header, *lines])
 
 
 @register_tool(AGENT_NAME)
@@ -942,6 +1027,13 @@ def register_submit_command(
         return f"数据分析应用的主文件必须是 .py（收到的是 {main_file}）"
     if not main_path.exists():
         return f"主文件 {main_file} 不存在，请先用 write_analysis_app_code 写代码"
+    try:
+        main_source = main_path.read_text(encoding="utf-8", errors="replace")
+    except Exception as exc:  # noqa: BLE001
+        return f"读取主文件 {main_file} 失败：{type(exc).__name__}: {exc}"
+    if not re.search(r"""if\s+__name__\s*==\s*['"]__main__['"]""", main_source):
+        return (f"主文件 {main_file} 缺少执行入口：spark-submit 直接提交会只加载不执行。"
+                "请在文件末尾补 if __name__ == '__main__': main() 后重新登记。")
 
     if num_executors is not None and num_executors <= 0:
         return f"num_executors 必须大于 0，当前值为 {num_executors}"

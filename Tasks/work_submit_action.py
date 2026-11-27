@@ -150,4 +150,13 @@ async def submit_existing_project(
         submitted_by=source_ref.get("warning_answered_by"),
         result=result,
     )
+    if str(result.get("type") or "").lower() != "error":
+        from Tasks.work_checker import mark_checks_done_for_submit
+        try:
+            async with AsyncSessionLocal() as session:
+                async with session.begin():
+                    await mark_checks_done_for_submit(session, project_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("提交成功但回写 checker 失败：%s: %s",
+                           type(exc).__name__, exc)
     return result

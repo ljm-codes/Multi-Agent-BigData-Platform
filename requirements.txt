@@ -35,3 +35,10 @@ tree-sitter-languages==1.10.2
 truststore==0.10.4
 uvicorn[standard]==0.42.0
 yarn-api-client==1.0.3
+httpx==0.28.1
+python-multipart==0.0.20
+kafka-python==2.3.0
+pyhive==0.7.0
+thrift==0.25.0
+thrift-sasl==0.4.3
+pure-sasl==0.6.2

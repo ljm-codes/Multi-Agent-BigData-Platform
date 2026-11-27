@@ -1,6 +1,6 @@
 <script setup>
 import { computed, ref } from 'vue'
-import { renderMarkdownLite } from '@/utils/text'
+import { escapeHtml, renderMarkdownLite } from '@/utils/text'
 
 const props = defineProps({
   interrupt: { type: Object, required: true },
@@ -23,7 +23,22 @@ function onClickBody(event) {
 }
 
 const isManual = computed(() => props.interrupt.kind === 'manual')
-const html = computed(() => renderMarkdownLite(props.interrupt.text || ''))
+const isTool = computed(() => props.interrupt.kind === 'tool')
+
+/** 工具中断约定：正文可带一个居中的 h1 作标题（submit_task），其余按 markdown 渲染 */
+function splitToolText(raw) {
+  const text = String(raw || '')
+  const match = text.match(/^\s*<h1[^>]*>([\s\S]*?)<\/h1>\s*/i)
+  if (!match) return { title: '', body: text }
+  return { title: match[1].replace(/<[^>]*>/g, '').trim(), body: text.slice(match[0].length) }
+}
+
+const html = computed(() => {
+  if (!isTool.value) return renderMarkdownLite(props.interrupt.text || '')
+  const { title, body } = splitToolText(props.interrupt.text)
+  const head = title ? `<h1 class="tool-title">${escapeHtml(title)}</h1>` : ''
+  return head + renderMarkdownLite(body)
+})
 
 function allow() {
   emit('submit', { pass: true, msg: '', force_terminate: false })
@@ -39,6 +54,16 @@ function terminate() {
   emit('submit', { pass: false, msg: reason.value.trim() || '人工强制终止', force_terminate: true })
 }
 
+function allowTool() {
+  emit('submit', { passed: true, reason: null })
+}
+
+function rejectTool() {
+  const msg = reason.value.trim()
+  if (!msg) return
+  emit('submit', { passed: false, reason: msg })
+}
+
 function autoSubmit() {
   emit('submit', 'yes')
 }
@@ -51,21 +76,32 @@ function manualSubmit() {
 <template>
   <div class="interrupt">
     <div class="head">
-      <span class="tag">{{ isManual ? '人工确认' : '提交确认' }}</span>
+      <span class="tag">{{ isTool ? '任务确认' : isManual ? '人工确认' : '提交确认' }}</span>
       <span class="hint">
-        {{ isManual ? '请核对结果后选择：允许继续 / 拒绝并给出建议 / 强制终止' : '请选择提交方式' }}
+        {{ isTool
+            ? '请核对以下任务内容，确认后才会创建任务；有异议请说明原因，退回调度修改'
+            : isManual
+                ? '请核对结果后选择：允许继续 / 拒绝并给出建议 / 强制终止'
+                : '请选择提交方式' }}
       </span>
     </div>
 
     <div class="body md" v-html="html" @click="onClickBody"></div>
 
-    <div v-if="isManual" class="reason">
-      <label for="interrupt-reason">拒绝原因（选择“拒绝”时必填）</label>
-      <textarea id="interrupt-reason" v-model="reason" rows="2" placeholder="说明哪里不符合预期"></textarea>
+    <div v-if="isManual || isTool" class="reason">
+      <label for="interrupt-reason">
+        {{ isTool ? '修改意见（选择“退回修改”时必填）' : '拒绝原因（选择“拒绝”时必填）' }}
+      </label>
+      <textarea id="interrupt-reason" v-model="reason" rows="2"
+                :placeholder="isTool ? '说明任务标题/目标哪里需要调整' : '说明哪里不符合预期'"></textarea>
     </div>
 
     <div class="actions">
-      <template v-if="isManual">
+      <template v-if="isTool">
+        <button class="primary" @click="allowTool">确认无误，继续</button>
+        <button class="ghost" :disabled="!reason.trim()" @click="rejectTool">退回修改</button>
+      </template>
+      <template v-else-if="isManual">
         <button class="primary" @click="allow">允许</button>
         <button class="ghost" :disabled="!reason.trim()" @click="reject">拒绝</button>
         <button class="ghost danger" @click="terminate">强制终止</button>
@@ -146,6 +182,13 @@ function manualSubmit() {
 .body :deep(h6) {
   margin: 10px 0 6px;
   font-size: 13px;
+}
+/* 工具中断（submit_task）的居中任务标题 */
+.body :deep(.tool-title) {
+  margin: 0 0 10px;
+  font-size: 17px;
+  font-weight: 700;
+  text-align: center;
 }
 .body :deep(.md-table-wrap) {
   margin: 8px 0;

@@ -57,7 +57,7 @@ from Tools.data_analysis_agent_tools import analysis_business_files
 from Tools.data_develop_agent_tools import (  # noqa: F401  # 把 jar 签名查询工具注册给 CVA
     get_jar_by_maven, view_java_api_code, view_java_api_roughly_info, view_java_class_by_jar,
 )
-from Tools.db import AsyncSessionLocal
+from Tools.db import AsyncSessionLocal, SessionLocal
 from Tools.registry import get_tools, get_priority_tools
 from services.cluster_materialize import check_project
 from Tools.run_command import arun_mvn_command, arun_python_command, run_mvn_command
@@ -592,12 +592,12 @@ def _upload_commit_git(root: str, rel: str, files: list[tuple[Path, str]]) -> st
     return code_commit.upload(f"/{rel.lstrip('/')}", files, f"submit {rel}")
 
 
-async def _save_app_file_idx(
+def _save_app_file_idx_sync(
         *, app_name: str, app_type: Literal["spark", "flink"],
         source_type: str, source_dir: str, commit_cmd: str,
         project_id: str | None = None, idx_type: str = "tmp",
 ) -> bool:
-    """upsert code.app_file_idx；更新时刷新 update_time"""
+    """upsert code.app_file_idx；用同步 Session，避免后台线程跨事件循环用 asyncpg。"""
     now = datetime.now(timezone.utc)
     try:
         base = pg_insert(AppFileIndex).values(
@@ -623,13 +623,27 @@ async def _save_app_file_idx(
                 "update_time": now,
             },
         )
-        async with AsyncSessionLocal() as session:
-            await session.execute(stmt)
-            await session.commit()
+        with SessionLocal() as session:
+            session.execute(stmt)
+            session.commit()
         return True
     except Exception as exc:  # noqa: BLE001
         logger.error(f"写入 code.app_file_idx 失败: {type(exc).__name__}: {exc}")
         return False
+
+
+async def _save_app_file_idx(
+        *, app_name: str, app_type: Literal["spark", "flink"],
+        source_type: str, source_dir: str, commit_cmd: str,
+        project_id: str | None = None, idx_type: str = "tmp",
+) -> bool:
+    """异步调用方走线程执行同步 DB，兼容主循环和后台线程的新 loop。"""
+    return await asyncio.to_thread(
+        _save_app_file_idx_sync,
+        app_name=app_name, app_type=app_type,
+        source_type=source_type, source_dir=source_dir,
+        commit_cmd=commit_cmd, project_id=project_id, idx_type=idx_type,
+    )
 
 
 # 源码目录不传打包/编译产物：运维侧读的、改的都是源码

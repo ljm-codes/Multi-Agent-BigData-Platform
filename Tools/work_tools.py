@@ -10,6 +10,8 @@ from typing import Any, Literal
 
 from langchain_core.messages import HumanMessage, ToolMessage
 from langchain_core.tools import tool
+from langgraph.types import interrupt
+
 from Tools.registry import AgentToolRuntime
 
 from SPO.main_agent_state_model import content_text
@@ -86,7 +88,7 @@ async def submit_task(
     作用：把用户这次的任务交给 Supervisor；新项目会先建占位 workspace，真实目录由 worker 创建。
     参数：
         task_title：任务短标题；
-        task_goal：任务目标/要做的事；必须完整保留用户原始需求（数字/字段/权重/topic/输出/时间口径），不要压缩或改写；系统会附加会话中的用户原话；
+        task_goal：任务目标/要做的事；必须完整保留用户原始需求（包括但不限于 数字、字段、权重、topic、输出、时间口径 等关键信息）
         workspace_id：已有工作区的 id；为空表示新项目；
         app_type：新项目的类型 flink/spark；有 workspace_id 时以工作区为准；
         workspace_title/workspace_description：新项目的标题/说明；
@@ -96,6 +98,9 @@ async def submit_task(
         action：run（开发+验证）/ verify（只验证）/ submit（只提交现有项目）。
     返回：JSON ack；含 accepted/task_id/workspace_id/status/queue_pos/reason。
           同一条用户消息重复提交会返回已有 task_id，不会新建。
+    注意：
+        - 该工具会自动发生中断信号，会自动将信息提供给用户进行审核
+        - 会自动将 task_title 和 task_goal 作为中断原文，提供给用户进行审核，若用户确认无误后会自动提交，若有异议不会创建任务，直接返回给你进行修改。
     """
     if not architecture_enabled():
         return _disabled()
@@ -115,6 +120,19 @@ async def submit_task(
     if action == "run" and not str(task_goal or "").strip():
         return _json({"ok": False, "reason": "missing_goal",
                       "message": "task_goal 不能为空"})
+    # 在这里发生中断
+    interrupt_text = f'<h1 style="text-align:center;">{task_title}</h1>\n{task_goal}'
+    answer = interrupt(interrupt_text)  # 传入 {"passed": true/false, "reason": null/"..."}
+    if not isinstance(answer, dict):
+        return _json({"ok": False, "reason": "canceled", "message": "用户输入了错误的返回信息，请直接询问用户或者再次运行该工具"})
+    passed = answer.get("passed")
+    if not isinstance(passed, bool):
+        return _json({"ok": False, "reason": "canceled", "message": f"用户输入了错误的返回信息，请直接询问用户或者再次运行该工具"})
+    reason = answer.get("reason")
+    if not passed and not reason:
+        return _json({"ok": False, "reason": "canceled", "message": "用户输入了错误的返回信息，请直接询问用户或者再次运行该工具"})
+    if not passed and reason:
+        return _json({"ok": False, "reason": "canceled", "message": reason})
 
     # router 的 task_goal 可能被压缩；把本轮用户原话原样附进 goal，worker 直接按原文执行
     requirements = _user_requirements(runtime)
@@ -318,18 +336,18 @@ async def get_task_progress(runtime: AgentToolRuntime, task_id: str) -> str:
         "attempt": task.get("attempt"),
         "max_attempts": task.get("max_attempts"),
         "run": ({
-            "run_id": run.get("run_id"),
-            "status": run.get("status"),
-            "outcome": run.get("outcome"),
-            "attempt_no": run.get("attempt_no"),
-            "heartbeat_at": run.get("heartbeat_at"),
-            "progress": run.get("progress") or {},
-        } if run else None),
+                    "run_id": run.get("run_id"),
+                    "status": run.get("status"),
+                    "outcome": run.get("outcome"),
+                    "attempt_no": run.get("attempt_no"),
+                    "heartbeat_at": run.get("heartbeat_at"),
+                    "progress": run.get("progress") or {},
+                } if run else None),
         "gate": ({
-            "gate_id": gate.get("gate_id"),
-            "kind": gate.get("kind"),
-            "question": gate.get("question") or "",
-        } if gate else None),
+                     "gate_id": gate.get("gate_id"),
+                     "kind": gate.get("kind"),
+                     "question": gate.get("question") or "",
+                 } if gate else None),
     })
 
 

@@ -134,6 +134,33 @@ async def big_data_analysis_code_agent(
             content=f"这是运维 Agent 转交的现网应用修复任务，项目已经存在（{state.get('project_name')}），"
                     f"不要重新初始化项目，直接定位并修改代码。\n修复清单：\n{tasks}"
         )
+    elif state.get("is_repair") and (state.get("app_name") or state.get("source_dir")):
+        ref = state.get("source_ref") or {}
+        app_name = state.get("app_name") or ref.get("app_name") or "-"
+        source_dir = state.get("source_dir") or ref.get("source_dir") or "-"
+        check_type = state.get("check_type") or ref.get("check_type") or "-"
+        check_desc = state.get("check_describe") or ref.get("check_describe") or "-"
+        check_data = state.get("check_data") or ref.get("check_data") or {}
+        error_describe = (state.get("error_describe")
+                          or ref.get("error_describe") or check_desc)
+        suggest = state.get("suggest") or ref.get("suggest") or ""
+        repair_list = state.get("task_list_ops") or ref.get("task_list") or []
+        evidence = ""
+        if isinstance(check_data, dict):
+            if check_data.get("stage_id") is not None:
+                evidence = f"stage={check_data.get('stage_id')}"
+            if check_data.get("skew_ratio") is not None:
+                evidence += f", skew_ratio={check_data.get('skew_ratio')}"
+        tasks = "\n".join(f"- {item}" for item in (repair_list or task_list or []))
+        handle_msg = HumanMessage(content=(
+            f"这是 checker/ops 转交的现有项目修复任务，项目已存在（{state.get('project_name')}）。"
+            f"应用：{app_name}；源码归档：{source_dir}；检查：{check_type} / {check_desc}"
+            f"{'（' + evidence + '）' if evidence else ''}。"
+            f"错误：{error_describe}；建议：{suggest or '-'}。"
+            "先读项目根 README.md / submit.sh 和现有代码，再决定数据源；"
+            "不要先新建 Hive 作业。\n修复清单：\n"
+            f"{tasks}"
+        ))
     if human_suggestion := state.get("human_suggestion"):
         handle_msg = HumanMessage(
             content=f"经人工核对，代码开发不符合业务需求（系统已自动锁定该项目）。人工建议为：\n{human_suggestion}"

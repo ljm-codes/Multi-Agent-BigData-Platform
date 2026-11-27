@@ -81,7 +81,9 @@ function extractInterrupt(payload) {
   if (!first) return null
   const value = first.value ?? first
   if (value == null) return null
-  if (typeof value === 'string') return { kind: 'submit', text: value }
+  // 工具自己 interrupt 时把展示原文直接作为 value（submit_task 传任务确认 HTML）；
+  // 旧的 CVA 自动/手动提交已改成 gate_kind=submit 的 dict，裸字符串只剩工具中断
+  if (typeof value === 'string') return { kind: 'tool', text: value }
   // info_inquiry 的结构化追问：{title, description, info_inquiry:[{question, suggestion, suggestion_index}]}
   if (typeof value === 'object' && Array.isArray(value.info_inquiry)) {
     return {

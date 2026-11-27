@@ -982,10 +982,14 @@ def _change_interval_content(
     if start_idx > end_idx:
         logger.error("不允许出现 start_idx 大于 end_idx 的情况")
         return f"不允许出现 start_idx 大于 end_idx 的情况. start_idx: {start_idx}, end_idx: {end_idx}"
-    # 进行备份修改
-    back_file_path = app_file_path.with_suffix(".bak")
-    shutil.copy2(app_file_path, back_file_path)
+    # 唯一备份 + 唯一临时文件；原文件只在 os.replace 成功时被替换。
+    # Windows 下 IDE/杀毒可能在 copy/remove 后短暂锁住 .bak/.tmp，
+    # 因此 replace 做有限重试；清理失败只留文件，不再回滚覆盖。
+    token = uuid4().hex
+    back_file_path = app_file_path.with_name(f".{app_file_path.name}.{token}.bak")
+    temp_path = app_file_path.with_name(f".{app_file_path.name}.{token}.tmp")
     try:
+        shutil.copy2(app_file_path, back_file_path)
         with open(app_file_path, "r", encoding='utf-8', newline='') as f:
             old_code = f.readlines()
         # 替换代码进行转换为列表
@@ -999,15 +1003,33 @@ def _change_interval_content(
             if not line.endswith(("\n", "\r")):
                 old_code[i] = line + "\n"
 
-        with open(app_file_path, "w", encoding='utf-8', newline='') as f:
+        with open(temp_path, "w", encoding='utf-8', newline='') as f:
             f.writelines(old_code)
-        # 清除备份文件
-        os.remove(back_file_path)
+
+        last_error: Exception | None = None
+        for _ in range(5):
+            try:
+                os.replace(temp_path, app_file_path)
+                last_error = None
+                break
+            except PermissionError as exc:
+                last_error = exc
+                time.sleep(0.2)
+        if last_error is not None:
+            raise last_error
+        # 清理备份；被 IDE/杀毒短暂占用时不影响修改结果
+        try:
+            os.remove(back_file_path)
+        except OSError:
+            pass
         return f"文件 {file_path} 修改成功"
     except Exception as e:
         logger.error(f"修改文件 {file_path} 失败{type(e).__name__}: {e}")
-        # 回滚
-        os.replace(back_file_path, app_file_path)
+        for path in (temp_path, back_file_path):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
         return f"修改文件 {file_path} 失败{type(e).__name__}: {e}"
 
 

@@ -10,11 +10,14 @@ from sqlalchemy import delete, select
 
 from SPO.postgresql_model import CheckLog
 from SPO.work_model import (
-    WorkGate, WorkLease, WorkNotice, WorkReport, WorkRun, WorkTask, WorkTurn,
-    WorkWorkspace,
+    WorkGate, WorkLease, WorkNotice, WorkReport, WorkRun, WorkSubmit, WorkTask,
+    WorkTurn, WorkWorkspace,
 )
 from Tasks import work_checker
-from Tasks.work_checker import assign_check, scan_checker_proposals, write_back_task
+from Tasks.work_checker import (
+    assign_check, mark_checks_done_for_submit, scan_checker_proposals,
+    write_back_task,
+)
 from Tasks.work_supervisor import WorkSupervisor
 from Tools.db import AsyncSessionLocal, async_engine
 from load_config.config import config
@@ -99,6 +102,19 @@ class WorkCheckerTest(unittest.IsolatedAsyncioTestCase):
             await session.commit()
         return check_id
 
+    def test_task_fields_carry_project_context(self):
+        check = SimpleNamespace(
+            check_type="数据倾斜", app_id="application_test",
+            check_describe="出现数据倾斜, 阶段 2", error_type="error")
+        workspace = SimpleNamespace(
+            project_name="spark-skew-test", project_date="2026-11-27")
+        title, goal, acceptance = work_checker._task_fields(
+            check, "app-test", workspace)
+        self.assertIn("spark-skew-test", goal)
+        self.assertIn("README.md", goal)
+        self.assertIn("不要先新建 Hive 作业", goal)
+        self.assertIn("提交成功", acceptance)
+
     async def test_scan_checker_creates_proposal(self):
         check_id = await self._add_check()
         workspace = SimpleNamespace(
@@ -143,13 +159,34 @@ class WorkCheckerTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(check.workspace_id)
         self.assertEqual(check.assigned_by, 1)
         self.assertEqual(task.status, "active")
-        # 模拟 run 成功收尾
+        # 模拟 run 成功收尾：没有提交时不能标 DONE
         async with AsyncSessionLocal() as session:
             async with session.begin():
                 task = await session.scalar(select(WorkTask).where(
                     WorkTask.task_id == task_id))
                 task.status = "completed"
                 await write_back_task(session, task)
+        async with AsyncSessionLocal() as session:
+            check = await session.scalar(select(CheckLog).where(
+                CheckLog.id == check_id))
+        self.assertEqual(check.status, "PENDING")
+        self.assertFalse(check.is_solved)
+
+        # 提交成功后收口
+        async with AsyncSessionLocal() as session:
+            session.add(WorkSubmit(
+                submit_id=str(uuid.uuid4()), task_id=task_id,
+                workspace_id=self.workspace_id, run_id=None, admin_id=1,
+                app_type="flink", app_name="app-test",
+                submit_mode="standalone_reviewed",
+                operation_key="test-%s" % uuid.uuid4(), command="true",
+                verified=True, warned=False,
+                result={"type": "info", "msg": "ok"},
+            ))
+            await session.commit()
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                await mark_checks_done_for_submit(session, self.workspace_id)
         async with AsyncSessionLocal() as session:
             check = await session.scalar(select(CheckLog).where(
                 CheckLog.id == check_id))
