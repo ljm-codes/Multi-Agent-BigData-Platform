@@ -271,7 +271,8 @@ def release_notice_to_redis():
         stmt = (select(
             CheckLog.app_id
         ).where(
-            CheckLog.status == "PENDING"
+            CheckLog.status == "PENDING",
+            CheckLog.workspace_id.is_(None),
         ).distinct(CheckLog.app_id).order_by(CheckLog.app_id, CheckLog.check_time.asc()))
         error_app_infos = []
         with SessionLocal() as session:

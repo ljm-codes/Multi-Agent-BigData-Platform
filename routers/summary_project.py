@@ -1,9 +1,7 @@
-import asyncio
 import posixpath
 import shlex
 from datetime import datetime, timezone
 from typing import Literal
-from urllib.parse import urlparse
 
 from fastapi import APIRouter, Request
 from pydantic import BaseModel
@@ -13,7 +11,6 @@ from SPO.postgresql_model import AdminThread, AppFileIndex
 from SPO.work_model import WorkLease, WorkMemory, WorkTask, WorkTurn, WorkWorkspace
 from SPO.route_results import RouteResponse, ResultCode
 from Tasks.work_registry import project_status_of
-from Tools import node_ssh
 from Tools.db import SessionLocal
 from Tools.job_command import split, validate_structure
 from Tools.log_settings import LogSetting
@@ -241,14 +238,6 @@ def _expected_program(app_type: str) -> str:
     return "spark-submit" if app_type == "spark" else "flink"
 
 
-def _client_host() -> str:
-    manager = str(((config.get("hadoop") or {}).get("yarn") or {}).get("manager") or "").strip()
-    if not manager:
-        return ""
-    if "://" not in manager:
-        manager = f"http://{manager}"
-    return urlparse(manager).hostname or ""
-
 
 @route.put("/command/{project_id}/edit")
 async def edit_command(
@@ -267,6 +256,7 @@ async def edit_command(
             if row is None or not (row.commit_cmd or "").strip():
                 return RouteResponse.error(msg="该项目还没有登记提交命令", code=ResultCode.NOT_FOUND)
             app_type = project.app_type
+            project_name = str(project.project_name or "")
             row_id = row.id
     except Exception as e:
         return RouteResponse.error(msg=f"在修改项目命令时出错({type(e).__name__})：{e}", code=ResultCode.DB_ERROR)
@@ -293,6 +283,14 @@ async def edit_command(
             session.commit()
     except Exception as e:
         return RouteResponse.error(msg=f"保存项目命令失败({type(e).__name__})：{e}", code=ResultCode.DB_ERROR)
+    # 手动改过的命令以 Postgres 为准：删掉 Redis 注册信息，避免提交任务仍用旧命令
+    if project_name:
+        try:
+            from Tools.share_check_tool import redis_con
+            prefix = "DDA" if app_type == "flink" else "DAA"
+            redis_con.delete(f"{prefix}:{project_name}")
+        except Exception as e:  # noqa: BLE001
+            logger.warning("删除 Redis 提交注册信息失败：%s: %s", type(e).__name__, e)
     return RouteResponse.ok(data={
         "project_id": project_id,
         "command": command,
@@ -302,7 +300,7 @@ async def edit_command(
 
 @route.post("/command/{project_id}/submit")
 async def submit_command(request: Request, project_id: str) -> RouteResponse:
-    """直接执行已保存的项目命令（SSH 到 RM 客户端节点）。"""
+    """创建提交任务；与任务板共用同一条 submit-only 路径（记录/监控/回写一致）。"""
     admin_id, error = _require_admin(request)
     if error:
         return error
@@ -314,68 +312,25 @@ async def submit_command(request: Request, project_id: str) -> RouteResponse:
             row = _latest_command_of(session, project_id)
             if row is None or not (row.commit_cmd or "").strip():
                 return RouteResponse.error(msg="该项目还没有登记提交命令", code=ResultCode.NOT_FOUND)
-            app_type = project.app_type
-            command = row.commit_cmd
-            row_id = row.id
     except Exception as e:
         return RouteResponse.error(msg=f"在获取项目命令时出错({type(e).__name__})：{e}", code=ResultCode.DB_ERROR)
 
     if not CONNECT_TO_CLUSTER:
         return RouteResponse.error(msg="集群被禁用，无法提交命令", code=ResultCode.SERVER_ERROR)
     try:
-        tokens = split(command)
-    except ValueError as e:
-        return RouteResponse.error(msg=str(e), code=ResultCode.INVALID_VALUE_ERROR)
-    expected = _expected_program(app_type)
-    if posixpath.basename(tokens[0]) != expected:
-        return RouteResponse.error(msg=f"{app_type} 项目的命令必须以 {expected} 开头",
-                                   code=ResultCode.INVALID_VALUE_ERROR)
-    if any("<jar>" in tok for tok in tokens):
-        return RouteResponse.error(msg="命令里的 jar 名还是 <jar>，请先打包或手动改成实际 jar 名",
-                                   code=ResultCode.INVALID_VALUE_ERROR)
-    structure_error = validate_structure(tokens)
-    if structure_error:
-        return RouteResponse.error(msg=structure_error, code=ResultCode.INVALID_VALUE_ERROR)
-    command = shlex.join(tokens)
-
-    host = _client_host()
-    if not host:
-        return RouteResponse.error(msg="无法从 hadoop.yarn.manager 解析提交主机", code=ResultCode.SERVER_ERROR)
-    shell_command = f"{command} 2>&1 | tail -n 40"
-    try:
-        res = await asyncio.to_thread(
-            node_ssh.run, host,
-            f"bash -o pipefail -c {shlex.quote(shell_command)}",
-            timeout=120,
+        from Tasks.work_supervisor import work_supervisor
+        result = await work_supervisor.request_action(
+            workspace_id=project_id, admin_id=admin_id, action="submit",
+            title=f"{project.title or project_id} - 提交",
+            goal="提交现有项目（使用项目页保存的命令）。",
         )
     except Exception as e:
-        return RouteResponse.error(msg=f"执行命令失败({type(e).__name__})：{e}", code=ResultCode.SERVER_ERROR)
-    if not res.ok:
-        return RouteResponse.error(msg=f"SSH 执行失败：{res.message}", code=ResultCode.SERVER_ERROR,
-                                   data={"project_id": project_id, "command": command})
-
-    try:
-        with SessionLocal() as session:
-            session.execute(
-                update(AppFileIndex)
-                .where(AppFileIndex.id == row_id)
-                .values(commit_cmd=command, idx_type="brief", update_time=datetime.now(timezone.utc))
-            )
-            session.commit()
-    except Exception as e:
-        logger.error(f"更新项目命令状态失败: {type(e).__name__}: {e}")
-
-    data = {
-        "project_id": project_id,
-        "command": command,
-        "idx_type": "brief",
-        "executed": True,
-        "exit_code": res.rc,
-        "output": (res.stdout or "")[-4000:],
-    }
-    if res.rc != 0:
-        return RouteResponse.error(msg=f"提交命令退出码 {res.rc}", code=ResultCode.SERVER_ERROR, data=data)
-    return RouteResponse.ok(data=data, msg="命令已提交")
+        return RouteResponse.error(msg=f"创建提交任务失败({type(e).__name__})：{e}", code=ResultCode.SERVER_ERROR)
+    if not result.get("ok"):
+        return RouteResponse.error(
+            msg=f"提交任务创建失败：{result.get('reason') or 'unknown'}",
+            code=ResultCode.INVALID_VALUE_ERROR, data=result)
+    return RouteResponse.ok(data=result, msg="提交任务已创建，请在任务板查看进度")
 
 
 @route.delete("/{project_id}")

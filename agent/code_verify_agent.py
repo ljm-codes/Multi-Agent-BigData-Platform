@@ -673,7 +673,7 @@ def _source_manifest(project_dir: Path) -> list[tuple[Path, str]]:
 async def _submit_target_code(
         app_name: str, app_type: Literal["spark", "flink"],
         commit_cmd: str, project_dir: Path,
-        *, project_id: str | None = None,
+        *, project_id: str | None = None, redis_key: str | None = None,
 ) -> None:
     """
     将项目源码传到 code.commit.path/{app_type}/{date}/{app_name}，
@@ -692,12 +692,23 @@ async def _submit_target_code(
     rel = _commit_rel_dir(app_type, date, app_name)
     source_dir = _commit_public_dir(source_type, root, rel)
 
-    if not await _save_app_file_idx(
-            app_name=app_name, app_type=app_type, commit_cmd=commit_cmd,
-            source_type=source_type, source_dir=source_dir,
-            project_id=project_id, idx_type="brief",
-    ):
+    saved = await _save_app_file_idx(
+        app_name=app_name, app_type=app_type, commit_cmd=commit_cmd,
+        source_type=source_type, source_dir=source_dir,
+        project_id=project_id, idx_type="brief",
+    )
+    if not saved:
         logger.error("写入 code.app_file_idx 失败（不影响后续上传）")
+    else:
+        # 登记到 Postgres 之后立即删掉 Redis 注册信息；后续提交从
+        # code.app_file_idx.commit_cmd 回退，不再依赖 Redis。
+        try:
+            key = redis_key or (
+                f"{'DDA' if app_type == 'flink' else 'DAA'}:{Path(project_dir).name}")
+            redis_con.delete(key)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("删除 Redis 提交注册信息失败: %s: %s",
+                           type(exc).__name__, exc)
 
     try:
         manifest = _source_manifest(Path(project_dir))
@@ -998,6 +1009,7 @@ def _package_submit_f_command(
     _schedule_submit_target_code(
         app_name=yarn_app_name, app_type="flink", commit_cmd=complete_command,
         project_dir=Path(app_path), project_id=project_id,
+        redis_key=f"DDA:{Path(app_path).name}",
     )
 
     # 运行
@@ -1194,6 +1206,7 @@ def _package_submit_s_command(
         _schedule_submit_target_code(
             app_name=app_name, app_type="spark", commit_cmd=complete_command,
             project_dir=app_path, project_id=project_id,
+            redis_key=f"DAA:{Path(app_path).name}",
         )
 
         if not CONNECT_TO_CLUSTER:
@@ -1616,6 +1629,22 @@ def _deep_has_failures(deep: Any) -> bool:
     return False
 
 
+def _background_deep_ok(state: CodeVerifyAgentMainState) -> bool | None:
+    """后台回流消息只有文本：按完成/超时/异常措辞判断深层是否可提交。"""
+    for msg in reversed(state.get("messages") or []):
+        if not isinstance(msg, HumanMessage):
+            continue
+        text = extract_text_content(msg)
+        if "后台任务" not in text:
+            continue
+        if "已完成" in text:
+            return True
+        if "超时中断" in text or "执行异常" in text:
+            return False
+        return None
+    return None
+
+
 # --------------- 工具网关 ---------------
 _CVA_TOOL_CATEGORIES = {
     name: cat for cat, names in get_priority_tools(CVA).items() for name in names
@@ -1857,9 +1886,16 @@ def _cva_no_tool_route(state: CodeVerifyAgentMainState, update: dict[str, Any],
     if state.get("is_submit") and status in ("deep", "done"):
         shallow = state.get("shallow_result")
         deep = state.get("deep_result")
-        # 强制闸门：shallow/deep 都必须存在且没有失败用例，才允许进 ver_submit
-        shallow_failed = shallow is None or _deep_has_failures(shallow)
+        # run_deep 会保留 shallow_result；后台回流的新一轮可能没有它，
+        # 此时以已通过的人工 shallow 闸门为准，不把 None 当失败。
+        shallow_failed = shallow is not None and _deep_has_failures(shallow)
         deep_failed = deep is None or _deep_has_failures(deep)
+        if deep is None and state.get("deep_task_id"):
+            bg_ok = _background_deep_ok(state)
+            if bg_ok is not None:
+                deep_failed = not bg_ok
+        logger.info("CVA 提交闸门: shallow=%s deep=%s shallow_failed=%s deep_failed=%s",
+                    shallow is not None, deep is not None, shallow_failed, deep_failed)
         if shallow_failed or deep_failed:
             return Command(goto="ver_end", update={
                 **update, **clean, **submit_info,

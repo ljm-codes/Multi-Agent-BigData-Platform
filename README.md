@@ -2,13 +2,20 @@
 Multi-Agent BigData Platform（多智能体大数据平台）
 </h1>
 
-**⚠️ 注意：本项目已经有部分已经达到了准生产水平，但仍还有部分功能仍在完善中。**
+**⚠️ 定位：Demo / 部分链路准生产；端到端集群运行时（Flink source、Kafka → HBase 数据链路）尚未收口，详见 [2026-11-28 评估报告](tests/acceptance/reports/2026-11-28-flink-stability-demo-eval.md)。**
 
 ## 系统化评测报告
 
 9 个用例、六维评分、逐例证据与限制说明：
 
 ~~[system_eval_docs/system-eval-report-2026-11-08.md](system_eval_docs/system-eval-report-2026-11-08.md)~~ **框架已更改，该报告已过期**
+
+## Demo 收尾状态（2026-11-28）
+
+- 原始目的：**just Demo**——演示多 Agent 的开发/验证/提交闭环；该目标已达成。
+- 已验证：任务板 / 多 Agent 分工 / CVA 本地验证 / 提交登记 / YARN 部署。
+- 已知边界：集群 connector 环境事实、Flink job 状态监控、ops 异常诊断未完成；Kafka → 窗口 → HBase 数据链路未端到端验证；测试集群已回滚、关机。
+- 详细结论与后续最小闭环见 [2026-11-28 Flink 稳定性 / Demo 评估结论](tests/acceptance/reports/2026-11-28-flink-stability-demo-eval.md)。
 
 ## 项目介绍
 
@@ -422,6 +429,9 @@ SSE 事件：`meta`、`update`、`status`、`token`、`interrupt`、`thread_swit
 9. 项目命令的“提交”只校验程序名和 shell 控制符，参数值是否合理由运行时决定；Spark 依赖的 HDFS 文件、Flink 的 jar
    需要已经上传 / 打包，`<jar>` 占位命令会被拒绝。
 10. 项目删除要求先删完相关会话；会话删除入口在聊天页，项目页只返回剩余的 `thread_ids` / 片段数，不做级联删会话。
+11. 集群运行时 last mile 未收口：本地 CVA 通过不代表集群 source 可运行；项目模板/环境没有提供集群 connector 版本与 import（如 shaded `flink-sql-connector-kafka`）。
+12. runtime monitor 只看 YARN app 状态；Flink job `RESTARTING` 可能被误报为 `RUNNING`，ops/checker 对 source 异常缺诊断。
+13. HBase 数据链路未端到端验证；connector 手修复只算 oracle，不计入架构通过率。
 
 ## 项目的未来方向
 
@@ -430,6 +440,7 @@ SSE 事件：`meta`、`update`、`status`、`token`、`interrupt`、`thread_swit
 2. 运维/转交会话的生命周期管理：清理入口、按时间归档 checkpoint、转交超时策略。
 3. 扩充评测集，把「能跑通」变成「可衡量」。
 4. 项目命令版本化：保留 `tmp` / `brief` 历史，支持回滚到上一次可提交命令。
+5. 补集群运行时 last mile：connector 环境事实、Flink job 状态/异常监控、ops 诊断；基线稳定后再做 N 轮稳定性与架构对比。
 
 ## License
 

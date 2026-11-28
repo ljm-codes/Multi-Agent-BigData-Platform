@@ -252,6 +252,17 @@ _POM_TEXT = """
                                     </includes>
                                 </filter>
                                 <filter>
+                                    <artifact>org.apache.hbase:hbase-shaded-client</artifact>
+                                    <includes>
+                                        <include>org/apache/hadoop/hbase/**</include>
+                                        <include>org/apache/hbase/**</include>
+                                        <include>tables/**</include>
+                                        <include>META-INF/**</include>
+                                        <include>*.xml</include>
+                                        <include>*.properties</include>
+                                    </includes>
+                                </filter>
+                                <filter>
                                     <artifact>*:*</artifact>
                                     <excludes>
                                         <exclude>META-INF/*.SF</exclude>
@@ -263,6 +274,13 @@ _POM_TEXT = """
                             <transformers>
                                 <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
                             </transformers>
+                            <!-- Kafka 客户端与集群父类加载器同名会导致 LinkageError；打成项目私有包 -->
+                            <relocations>
+                                <relocation>
+                                    <pattern>org.apache.kafka</pattern>
+                                    <shadedPattern>com.fm.shaded.kafka</shadedPattern>
+                                </relocation>
+                            </relocations>
                         </configuration>
                     </execution>
                 </executions>

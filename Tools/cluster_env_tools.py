@@ -10,7 +10,6 @@ from confluent_kafka import TopicPartition, ConsumerGroupTopicPartitions
 from confluent_kafka.admin import AdminClient, OffsetSpec
 from hdfs import InsecureClient
 from langchain_core.tools import tool
-from langgraph.prebuilt import ToolRuntime
 from Tools.registry import AgentToolRuntime
 from sqlalchemy import select, and_, text
 
@@ -461,7 +460,7 @@ def ls_hdfs(path: str = "/") -> str:
                      f"\t{status_dict.get('owner', 'UNKNOWN')}\t{status_dict.get('group', 'UNKNOWN')}"
                      f"\t{status_dict.get('type', 'DIRECTORY')}\t{status_dict.get('length', 0)}"
                      f"\t{mod_time}\t{'/' if path == '/' else path + '/'}{file_name}")
-    return f"Found {len(lines)} items" + "\n".join(lines)
+    return f"Found {len(lines)} items\n" + "\n".join(lines)
 
 
 @register_tool("DDA", priority=1)
@@ -476,8 +475,14 @@ def read_hdfs_file(
     读取 HDFS 上指定路径下的文件内容
     参数：
         path：可选，指定的 HDFS 路径，默认 "/"。
+        encoding：可选，指定的文件编码，默认 "utf-8"。
+        mode：可选，指定的读取模式，默认 "cat"。
+        n：可选，指定的读取行数，默认 10。 -> 当 mode 为 head 或tail 时有效
+    注意：
+        - 该工具的文本读取会进行文本数量限制，所以能用 tail head 的就尽量使用，除非该文件大小并不是很大
+        - 该工具无法读取二进制等非文本文件，否则会报错（如 'xxx' codec can't decode byte 0xd1 in position 0: invalid continuation byte等）
     返回：
-        - 成功：返回文件内容
+        - 成功：返回文件内容(当超限时，返回的内容大致为：xxx...xxx)
         - 失败：返回错误信息，例如："读取文件失败: 错误信息"
     """
     if not _hdfs_client:
@@ -486,11 +491,18 @@ def read_hdfs_file(
         with _hdfs_client.read(path, encoding=encoding) as f:
             lines = f.readlines()
             if mode == "cat":
-                return "\n".join(lines)
+                read_text = "\n".join(lines)
             elif mode == "head":
-                return "\n".join(lines[:n])
+                read_text = "\n".join(lines[:n])
             elif mode == "tail":
-                return "\n".join(lines[-n:])
+                read_text = "\n".join(lines[-n:])
+            else:
+                return f"不支持的读取模式: {mode}"
+        if read_text is None:
+            return f"读取异常"
+        if len(read_text) > 3000:
+            read_text = read_text[:1000] + '...' + read_text[-1000:]
+        return f"文本内容：{read_text}"
     except Exception as e:
         return f"读取文件失败: {e}"
 

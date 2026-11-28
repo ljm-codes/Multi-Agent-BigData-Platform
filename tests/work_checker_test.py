@@ -115,6 +115,70 @@ class WorkCheckerTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("不要先新建 Hive 作业", goal)
         self.assertIn("提交成功", acceptance)
 
+    async def test_source_ref_uses_ops_handover(self):
+        check = SimpleNamespace(
+            id=20, app_id="application_test", check_type="数据倾斜",
+            error_type="error", check_describe="出现数据倾斜",
+            check_data={"skew_ratio": 40.0}, checker_error="",
+            repeat_count=2)
+        workspace = SimpleNamespace(project_name="p", project_date="2026-11-28")
+        handover = {
+            "decision": "handover",
+            "error_describe": "stage 2 hot key",
+            "suggest": "改 spark_skew_job.py",
+            "task_list": ["改 spark_skew_job.py:42 的 groupBy"],
+        }
+        ref = await work_checker._source_ref_for(
+            None, check, "", workspace, handover)
+        self.assertEqual(ref["error_describe"], "stage 2 hot key")
+        self.assertEqual(ref["suggest"], "改 spark_skew_job.py")
+        self.assertEqual(ref["task_list"], ["改 spark_skew_job.py:42 的 groupBy"])
+        self.assertEqual(ref["repeat_count"], 2)
+        self.assertEqual(ref["ops_decision"], "handover")
+
+    async def test_scan_skipped_when_ops_owns_checker_tasks(self):
+        from Tasks import work_registry
+        work_registry.set_ops_checker_owner(True)
+        try:
+            created = await scan_checker_proposals(limit=1)
+        finally:
+            work_registry.set_ops_checker_owner(False)
+        self.assertEqual(created, [])
+
+    async def test_create_task_from_handover(self):
+        check_id = await self._add_check()
+        workspace = SimpleNamespace(
+            workspace_id=self.workspace_id, status="active")
+
+        async def fake_resolve(check):
+            return workspace, "app-test"
+
+        handover = {
+            "decision": "handover",
+            "error_describe": "ops err",
+            "suggest": "ops sug",
+            "task_list": ["改 a.py"],
+        }
+        with patch.object(work_checker, "resolve_workspace", fake_resolve):
+            created = await work_checker.create_task_from_handover(
+                app_id="application_test", app_type="FLINK",
+                app_name="app-test", handover=handover)
+        self.assertIsNotNone(created, created)
+        async with AsyncSessionLocal() as session:
+            check = await session.scalar(select(CheckLog).where(
+                CheckLog.id == check_id))
+            task = await session.scalar(select(WorkTask).where(
+                WorkTask.task_id == created["task_id"]))
+            gate = await session.scalar(select(WorkGate).where(
+                WorkGate.task_id == task.task_id,
+                WorkGate.kind == "proposal"))
+        self.assertEqual(check.workspace_id, self.workspace_id)
+        self.assertEqual(task.source_ref["suggest"], "ops sug")
+        self.assertEqual(task.source_ref["task_list"], ["改 a.py"])
+        self.assertEqual(task.source_ref["repeat_count"], 1)
+        self.assertIn("suggest", gate.payload)
+        self.assertEqual(gate.payload["suggest"], "ops sug")
+
     async def test_scan_checker_creates_proposal(self):
         check_id = await self._add_check()
         workspace = SimpleNamespace(

@@ -1159,7 +1159,6 @@ async def _verify_deep_execute(state: Any, runtime: Any) -> Command:
         return Command(goto="ver_chat", update={
             **update_state,
             "deep_task_id": deep_task_id,
-            "shallow_result": None,
         })
 
     if app_type == "spark":
@@ -1217,7 +1216,6 @@ async def _verify_deep_execute(state: Any, runtime: Any) -> Command:
         return Command(goto="ver_chat", update={
             **update_state,
             "deep_task_id": deep_task_id,
-            "shallow_result": None,
         })
 
     return _route_error(

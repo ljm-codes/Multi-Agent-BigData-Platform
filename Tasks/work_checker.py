@@ -12,6 +12,7 @@ from sqlalchemy import and_, select, update
 from SPO.postgresql_model import AppFileIndex, CheckLog
 from SPO.work_model import WorkGate, WorkSubmit, WorkTask, WorkWorkspace
 from Tasks.work_notice import add_notice
+from Tasks.work_registry import ops_checker_owner
 from Tools.db import AsyncSessionLocal
 from Tools.log_settings import LogSetting
 from load_config.config import config
@@ -80,11 +81,21 @@ def _creation_policy(workspace: WorkWorkspace) -> str:
     return policy if policy in ("auto", "ask_first") else "ask_first"
 
 
+_FALLBACK_SUGGEST = ("按检查证据修复现有项目；先读项目根 README.md / submit.sh "
+                     "和源码，再决定方案；不要先新建 Hive 作业。")
+
+
 async def _source_ref_for(
         session, check: CheckLog, app_name: str, workspace: WorkWorkspace,
+        diagnosis: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """把 ops/checker 已有的定位信息一次性交给 worker/DAA。"""
-    error_describe = check.check_describe or check.error_type or ""
+    """把 checker 字段和 ops 的真实 HandoverMsgModel 一次性交给 worker/DAA。"""
+    diag = diagnosis or {}
+    diag_error = str(diag.get("error_describe") or "").strip()
+    diag_suggest = str(diag.get("suggest") or "").strip()
+    diag_tasks = [str(item).strip() for item in (diag.get("task_list") or [])
+                  if str(item).strip()]
+    error_describe = diag_error or check.check_describe or check.error_type or ""
     ref: dict[str, Any] = {
         "checker_log_id": check.id,
         "app_id": check.app_id,
@@ -93,11 +104,11 @@ async def _source_ref_for(
         "error_type": check.error_type,
         "check_describe": check.check_describe or "",
         "check_data": check.check_data or {},
+        "checker_error": check.checker_error or "",
+        "repeat_count": int(check.repeat_count or 1),
         "error_describe": error_describe,
-        # 新路径没跑 ops-Agent 诊断；先给确定性兜底，DAA 仍要读源码定位
-        "suggest": ("按检查证据修复现有项目；先读项目根 README.md / submit.sh "
-                    "和源码，再决定方案；不要先新建 Hive 作业。"),
-        "task_list": [
+        "suggest": diag_suggest or _FALLBACK_SUGGEST,
+        "task_list": diag_tasks or [
             f"修复 {check.check_type}: {error_describe}",
             "核对项目源码/提交命令/输出，定位问题文件与方法",
             "修复后重新验证并提交",
@@ -105,6 +116,9 @@ async def _source_ref_for(
         "project_name": workspace.project_name or "",
         "project_date": workspace.project_date or "",
     }
+    if diagnosis is not None:
+        ref["ops_diagnosis"] = diagnosis
+        ref["ops_decision"] = str(diag.get("decision") or "handover")
     if app_name:
         idx = await session.scalar(
             select(AppFileIndex).where(and_(
@@ -237,10 +251,134 @@ async def _create_task_for_check(
         return None
 
 
+async def create_task_from_handover(
+        *, app_id: str, app_type: str, app_name: str,
+        handover: dict[str, Any],
+) -> dict[str, Any] | None:
+    """ops-Agent 的 HandoverMsgModel -> work.task；不搬源码、不启动旧 dev 线程。"""
+    workspace_id = ""
+    try:
+        async with AsyncSessionLocal() as session:
+            first = await session.scalar(
+                select(CheckLog).where(and_(
+                    CheckLog.app_id == app_id,
+                    CheckLog.status == "PENDING",
+                    CheckLog.is_solved.is_(False),
+                    CheckLog.workspace_id.is_(None),
+                )).order_by(CheckLog.check_time.asc(), CheckLog.id.asc()).limit(1)
+            )
+            if first is None:
+                return None
+            workspace, resolved_name = await resolve_workspace(first)
+            if workspace is None:
+                return None
+            workspace_id = workspace.workspace_id
+            app_name = resolved_name or app_name
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("ops 转交解析 workspace 失败 app=%s: %s: %s",
+                       app_id, type(exc).__name__, exc)
+        return None
+
+    now = _now()
+    try:
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                rows = (await session.scalars(
+                    select(CheckLog).where(and_(
+                        CheckLog.app_id == app_id,
+                        CheckLog.status == "PENDING",
+                        CheckLog.is_solved.is_(False),
+                        CheckLog.workspace_id.is_(None),
+                    )).with_for_update(skip_locked=True)
+                    .order_by(CheckLog.check_time.asc(), CheckLog.id.asc())
+                )).all()
+                if not rows:
+                    return None
+                workspace = await session.scalar(select(WorkWorkspace).where(
+                    WorkWorkspace.workspace_id == workspace_id))
+                if workspace is None or workspace.status != "active":
+                    return None
+                primary = rows[0]
+                ref = await _source_ref_for(
+                    session, primary, app_name, workspace, diagnosis=handover)
+                ref["checker_log_ids"] = [int(row.id) for row in rows]
+                title, goal, acceptance = _task_fields(primary, app_name, workspace)
+                active = _creation_policy(workspace) == "auto"
+                status = "active" if active else "proposed"
+                task = WorkTask(
+                    task_id=str(uuid.uuid4()),
+                    workspace_id=workspace.workspace_id,
+                    admin_id=int(workspace.admin_id),
+                    title=title, goal=goal, constraints="", acceptance=acceptance,
+                    status=status, status_reason="", headline="",
+                    attempt=0, max_attempts=int(_cfg("max_attempts", 3)),
+                    priority=0, pin_next=False, source="checker",
+                    source_ref=ref, origin_thread_id=None,
+                    enqueued_at=now, created_at=now, updated_at=now,
+                )
+                session.add(task)
+                await session.flush()
+                for row in rows:
+                    row.workspace_id = workspace.workspace_id
+                    row.assigned_at = now
+                    row.assigned_by = None
+                if not active:
+                    session.add(WorkGate(
+                        gate_id=str(uuid.uuid4()),
+                        task_id=task.task_id, run_id=None,
+                        kind="proposal",
+                        question=(f"应用 {app_name or app_id} 属于项目 "
+                                  f"{workspace.title or workspace.workspace_id}，"
+                                  f"是否开始处理 {primary.check_type}？"),
+                        payload={
+                            "checker_log_id": primary.id,
+                            "checker_log_ids": ref["checker_log_ids"],
+                            "app_id": app_id,
+                            "check_type": primary.check_type,
+                            "error_type": primary.error_type,
+                            "check_describe": primary.check_describe,
+                            "error_describe": ref["error_describe"],
+                            "suggest": ref["suggest"],
+                            "task_list": ref["task_list"],
+                        },
+                        options=["开始", "拒绝"],
+                        status="open", priority=0,
+                        remind_policy={"intervals_s": _cfg(
+                            "reminder_intervals_s", [600, 3600, 14400, 86400])},
+                        remind_count=0,
+                        next_remind_at=now + timedelta(minutes=10),
+                        created_at=now,
+                    ))
+                    add_notice(
+                        session, task_id=task.task_id,
+                        admin_id=int(workspace.admin_id), kind="gate",
+                        headline=f"ops 转交：{primary.check_type}，待确认",
+                    )
+                else:
+                    add_notice(
+                        session, task_id=task.task_id,
+                        admin_id=int(workspace.admin_id), kind="info",
+                        headline=f"ops 转交任务已入队：{primary.check_type}",
+                    )
+                await session.flush()
+                return {"task_id": task.task_id,
+                        "workspace_id": workspace.workspace_id,
+                        "admin_id": int(workspace.admin_id),
+                        "project_name": workspace.project_name or "",
+                        "status": status}
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("ops 转交建 task 失败 app=%s: %s: %s",
+                       app_id, type(exc).__name__, exc)
+        return None
+
+
 async def scan_checker_proposals(
         limit: int = 20, *, check_ids: list[int] | None = None,
 ) -> list[dict[str, Any]]:
     """扫未归属 PENDING；能解析 workspace 就按 creation_policy 建卡。"""
+    if ops_checker_owner():
+        # checker 行由 operations_main -> app_handover -> create_task_from_handover 负责
+        return []
     try:
         async with AsyncSessionLocal() as session:
             stmt = select(CheckLog).where(
@@ -400,8 +538,9 @@ async def write_back_task(session, task: WorkTask) -> None:
     if task.source != "checker":
         return
     ref = task.source_ref or {}
-    check_id = ref.get("checker_log_id")
-    if not check_id:
+    raw_ids = ref.get("checker_log_ids") or [ref.get("checker_log_id")]
+    check_ids = [int(item) for item in raw_ids if item is not None]
+    if not check_ids:
         return
     if task.status == "completed":
         if not await _has_successful_submit(session, task.workspace_id):
@@ -410,7 +549,7 @@ async def write_back_task(session, task: WorkTask) -> None:
     else:
         done = False
     await session.execute(
-        update(CheckLog).where(CheckLog.id == int(check_id)).values(
+        update(CheckLog).where(CheckLog.id.in_(check_ids)).values(
             status=_CHECK_DONE if done else _CHECK_ESCALATED,
             is_solved=done,
             update_time=_now(),

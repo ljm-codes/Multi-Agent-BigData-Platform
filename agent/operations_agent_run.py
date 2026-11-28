@@ -32,7 +32,6 @@ from SPO.operations_agent_state_model import OperationsAndReconcileInputState, O
 from SPO.postgresql_model import AgentRun, app_lease, CheckLog, AppFileIndex
 from Tools import code_commit, node_ssh
 from Tools.log_settings import LogSetting
-from Tasks.work_registry import architecture_enabled
 from Tools.alarm_sender import send_warning_msg
 from Tools.db import SessionLocal
 from Tools.share_check_tool import redis_con
@@ -254,7 +253,8 @@ def _load_error_info(aid: str):
             and_(
                 CheckLog.app_id == aid,
                 CheckLog.status == "PENDING",
-                CheckLog.is_solved.is_(False)
+                CheckLog.is_solved.is_(False),
+                CheckLog.workspace_id.is_(None),
             )
         ).order_by(CheckLog.check_time, CheckLog.repeat_count.desc(), CheckLog.id)
         result = session.execute(stmt)
@@ -277,7 +277,8 @@ def _load_error_info(aid: str):
             and_(
                 CheckLog.app_id == aid,
                 CheckLog.status == "PENDING",
-                CheckLog.is_solved.is_(False)
+                CheckLog.is_solved.is_(False),
+                CheckLog.workspace_id.is_(None),
             )
         ).group_by(CheckLog.app_type)
         result = session.execute(stmt).first()
@@ -481,6 +482,7 @@ async def worker_handle(aid: str, sid: str):
             context=OperationsAndReconcileContext(app_id=aid, session_id=sid))
         interrupted = isinstance(result, dict) and bool(result.get("__interrupt__"))
         handover_tid = result.get("handover_dev_thread_id") if isinstance(result, dict) else ""
+        handover_task_id = result.get("handover_task_id") if isinstance(result, dict) else ""
         out_msg = result.get("out_msg", "") if isinstance(result, dict) else ""
         if interrupted:
             # 图停在人工审核；保留 lease，等 /ops/agent/resume
@@ -494,6 +496,14 @@ async def worker_handle(aid: str, sid: str):
             run_finished = True
             held = True
             logger.info(f"应用 {aid} 已转交开发: {handover_tid}")
+        elif handover_task_id:
+            # 新架构：app_handover 已建 work.task；checker 行归任务管，ops 不再清账。
+            # 租约照常释放，队列里同 app 的残留会因“没有未分配 PENDING 行”被跳过。
+            run_finished = True
+            await asyncio.to_thread(
+                _finish_agent_run, sid, "DONE",
+                f"已创建开发任务 {handover_task_id}", "")
+            logger.info(f"应用 {aid} 已创建开发任务: {handover_task_id}")
         elif result.get("type", "") == "error":
             await asyncio.to_thread(
                 resolve_pending_errors, aid, solved=False, note=f"ops error: {out_msg[:200]}"
@@ -583,10 +593,6 @@ async def operations_main():
     tasks: set[asyncio.Task] = set()
     try:
         while RUNNING:
-            # 新通道开启后，旧 ops 不再领取新的检查项；由 supervisor 建 task 处理
-            if architecture_enabled():
-                await asyncio.sleep(5)
-                continue
             # 当有空闲的Agent时，从redis中获取一个应用中的错误应用ID
             while len(tasks) < n_workers:
                 app_id = await asyncio.to_thread(get_error_app_id)

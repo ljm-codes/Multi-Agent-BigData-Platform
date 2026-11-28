@@ -19,7 +19,7 @@
   * 导入 agent._operations_agent 期间给 builtins.open 装垫片 —— 该模块用
     open("./prompt/operations_agent.md") 这种 CWD 相对路径读手册（缺陷, 见 t1 输出）。
   * 导入之后替换 大模型 / SessionLocal / AsyncSessionLocal / send_warning_msg,
-    并把 23 个工具的 .func 换成桩 —— 图里 chat_end 会删 app_lease、app_summary 会改
+    并把 25 个工具的 .func 换成桩 —— 图里 chat_end 会删 app_lease、app_summary 会改
     CheckLog, 所以桩必须**先于任何 invoke** 装好。
 """
 import asyncio
@@ -374,7 +374,7 @@ def t0_wiring():
     section("[0] 注册表 -> 图的接线")
     prio = get_priority_tools("OM")
     count = sum(len(v) for v in prio.values())
-    check("23 个工具全部登记进优先级表", count == 23, f"实际 {count} 个: {sorted(prio)}")
+    check("25 个工具全部登记进优先级表", count == 25, f"实际 {count} 个: {sorted(prio)}")
     check("工具全在 tool_to_category 里（没有掉进 -1 的）",
           len(OA.tool_to_category) == count,
           f"tool_to_category={len(OA.tool_to_category)} / 注册表={count}")
@@ -806,6 +806,34 @@ def t8_tool_path_isolated():
           len(WARNINGS) > 0, f"告警记录={WARNINGS}")
 
 
+def t9_handover_new_arch():
+    section("[9] app_handover 走新架构建 task，不碰 dev_handover")
+    import types as _types
+    import Tasks.work_checker as WC
+
+    async def fake_create(**kwargs):
+        return {"task_id": "task-1", "workspace_id": "ws-1",
+                "project_name": "p"}
+
+    real_create = WC.create_task_from_handover
+    real_feishu = OA.send_feishu_text
+    WC.create_task_from_handover = fake_create
+    OA.send_feishu_text = lambda *a, **k: (True, "stub")
+    try:
+        state = {"app_type": "SPARK", "app_file_path": "",
+                 "error_describe": "OOM", "suggest": "加内存",
+                 "task_list": ["改 fault_job.py:42"]}
+        runtime = _types.SimpleNamespace(
+            context=OperationsAndReconcileContext(
+                app_id="application_1", session_id="sid-h"))
+        out = asyncio.run(OA.app_handover(state, runtime))
+    finally:
+        WC.create_task_from_handover = real_create
+        OA.send_feishu_text = real_feishu
+    check("新架构返回 handover_task_id",
+          out.get("handover_task_id") == "task-1", f"out={out}")
+
+
 if __name__ == "__main__":
     print("=" * 72)
     print("运维 Agent 图 验证（离线：桩掉模型 / 工具 / 会话，不连集群与库）")
@@ -813,7 +841,8 @@ if __name__ == "__main__":
     install_collaborators()
     for fn in (t0_wiring, t0b_sync_invoke, t1_normal_converge, t1b_summary_error_branch,
                t2_same_level_parallel, t3_skip_level_rejected, t4_downgrade_allowed,
-               t5_retry_limit, t6_unparsable, t7_worker_handle, t8_tool_path_isolated):
+               t5_retry_limit, t6_unparsable, t7_worker_handle, t8_tool_path_isolated,
+               t9_handover_new_arch):
         try:
             fn()
         except Exception as e:  # 用例自身炸了也要计入失败

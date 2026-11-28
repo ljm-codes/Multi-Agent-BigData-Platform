@@ -2,21 +2,25 @@
 from __future__ import annotations
 
 import asyncio
+import shlex
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from urllib.parse import urlparse
 
 from sqlalchemy import and_, select
 from sqlalchemy.exc import IntegrityError
 
+from SPO.postgresql_model import AppFileIndex
 from SPO.work_model import WorkLease
 from Tasks.work_submit import (
     get_submit_state, mark_submit_failed, mark_submit_result, mark_submit_started,
 )
 from Tasks.work_submit_record import record_submit
+from Tools import node_ssh
 from Tools.db import AsyncSessionLocal
 from Tools.log_settings import LogSetting
 from Tools.share_check_tool import redis_con
-from load_config.config import ROOT_BASE_DIR_PATH
+from load_config.config import ROOT_BASE_DIR_PATH, config
 
 logger = LogSetting.create(__name__)
 
@@ -58,6 +62,23 @@ async def _acquire_submit_lease(
         return False
 
 
+def _run_stored_submit_command(command: str, app_type: str) -> dict[str, Any]:
+    """执行 code.app_file_idx 里已登记好的最终命令（Redis 注册信息已删）。"""
+    manager = str(((config.get("hadoop") or {}).get("yarn") or {}).get("manager") or "")
+    base = manager.rstrip("/")
+    host = urlparse(base).hostname if "://" in base else base.split(":")[0]
+    if not host:
+        return {"type": "error", "msg": "无法从 hadoop.yarn.manager 解析提交主机",
+                "app_type": app_type}
+    shell = f"{command} 2>&1 | tail -n 40"
+    res = node_ssh.run(host, f"bash -o pipefail -c {shlex.quote(shell)}", timeout=120)
+    if not res.ok:
+        return {"type": "error", "msg": f"SSH 执行失败：{res.message}",
+                "command": command, "app_type": app_type}
+    return {"type": "info", "msg": "已按登记命令提交", "command": command,
+            "app_type": app_type, "output": (res.stdout or "")[-2000:]}
+
+
 async def submit_existing_project(
         task: dict[str, Any], workspace: dict[str, Any], run_id: str,
         attempt_no: int,
@@ -74,13 +95,33 @@ async def submit_existing_project(
     redis_key = f"{prefix}:{project_name}"
     raw_command = redis_con.hget(redis_key, "submit_command")
     raw_name = redis_con.hget(redis_key, "app_name")
-    if not raw_command or not raw_name:
-        return {"type": "error",
-                "msg": f"未找到提交注册信息（{redis_key}），请先完成提交信息登记。"}
     if isinstance(raw_command, bytes):
         raw_command = raw_command.decode("utf-8")
     if isinstance(raw_name, bytes):
         raw_name = raw_name.decode("utf-8")
+    # 登记完成后 Redis 注册信息会被删掉；后续提交从 Postgres 的
+    # code.app_file_idx.commit_cmd 回退，不再依赖 Redis。
+    stored_command = ""
+    if not raw_command or not raw_name:
+        try:
+            async with AsyncSessionLocal() as session:
+                row = await session.scalar(
+                    select(AppFileIndex).where(and_(
+                        AppFileIndex.project_id == project_id,
+                        AppFileIndex.app_type == app_type.upper(),
+                    )).order_by(AppFileIndex.update_time.desc()).limit(1)
+                )
+            if row is not None:
+                raw_name = raw_name or str(row.app_name or "")
+                if not raw_command:
+                    stored_command = str(row.commit_cmd or "").strip()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("读取 code.app_file_idx 提交命令失败：%s: %s",
+                           type(exc).__name__, exc)
+    if (not raw_command and not stored_command) or not raw_name:
+        return {"type": "error",
+                "msg": (f"未找到提交注册信息（{redis_key} / code.app_file_idx），"
+                        "请先完成提交信息登记。")}
     operation_key = f"{task.get('task_id')}:{attempt_no}:submit"
 
     existing = await get_submit_state(run_id, operation_key)
@@ -101,7 +142,10 @@ async def submit_existing_project(
     await mark_submit_started(run_id, operation_key)
     app_path = ROOT_BASE_DIR_PATH / "tmp_code" / app_type / date / project_name
     try:
-        if app_type == "flink":
+        if stored_command:
+            result = await asyncio.to_thread(
+                _run_stored_submit_command, stored_command, app_type)
+        elif app_type == "flink":
             from agent.code_verify_agent import _package_submit_f_command
             result = await asyncio.to_thread(
                 _package_submit_f_command,
@@ -134,7 +178,7 @@ async def submit_existing_project(
                            else "standalone_unreviewed")
         else:
             submit_mode = "standalone_unverified"
-    await record_submit(
+    submit_id = await record_submit(
         task_id=str(task.get("task_id") or ""),
         workspace_id=project_id,
         run_id=run_id,
@@ -159,4 +203,19 @@ async def submit_existing_project(
         except Exception as exc:  # noqa: BLE001
             logger.warning("提交成功但回写 checker 失败：%s: %s",
                            type(exc).__name__, exc)
+        if submit_id:
+            # 命令返回成功不等于应用成功：后台盯 YARN 最终状态
+            from Tasks.work_runtime_monitor import start_runtime_monitor
+            try:
+                start_runtime_monitor(
+                    submit_id=str(submit_id),
+                    task_id=str(task.get("task_id") or ""),
+                    admin_id=int(task.get("admin_id") or 0),
+                    app_type=app_type,
+                    app_name=str(raw_name),
+                    result=result,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("启动运行时监控失败：%s: %s",
+                               type(exc).__name__, exc)
     return result

@@ -30,6 +30,8 @@ class OperationsAndReconcileMainState(MessagesState):
     app_file_path: NotRequired[str]
     # handover 成功后的开发会话信息（前端据此显示入口）
     handover_dev_thread_id: NotRequired[str]
+    # 新架构：app_handover 已创建 work.task；checker 行归该任务负责
+    handover_task_id: NotRequired[str]
     handover_app_name: NotRequired[str]
     handover_project_name: NotRequired[str]
 
@@ -65,6 +67,8 @@ class OperationsAndReconcileOutputState(TypedDict):
     out_msg: str
     # 非空表示本次运维已把任务转交开发，运行记录/租约由开发流程收尾
     handover_dev_thread_id: NotRequired[str]
+    # 新架构：已创建 work.task，checker 行由该任务负责，ops 不再清账
+    handover_task_id: NotRequired[str]
 
 
 class ErrorInfo(TypedDict):

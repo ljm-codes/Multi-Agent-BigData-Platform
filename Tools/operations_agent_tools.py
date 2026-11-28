@@ -21,12 +21,13 @@ import json
 import re
 import shlex
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional, Tuple, Literal
 
 import requests
+from hdfs import InsecureClient
 from langchain_core.tools import tool
-from langgraph.prebuilt import ToolRuntime
 from Tools.registry import AgentToolRuntime
 from langgraph.types import interrupt
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
@@ -64,6 +65,13 @@ REMOTE_APP_LOG_DIR = _yarn_conf.get("remote_app_log_dir", "/tmp/logs")
 LOG_USER = _yarn_conf.get("log_user", "hadoop")
 # 重提作业用的命令行落在 HDFS 的哪个目录下（{app_type}/cmd/{app_name}.cmd）
 STARTUP_CMD_DIR = _yarn_conf.get("startup_cmd_dir", "/app")
+_hdfs_conf = (config.get("hadoop") or {}).get("hdfs") or {}
+_hdfs_webhdfs_url = _hdfs_conf.get("webhdfs", {}).get("url", "node1:9870")
+if "://" not in _hdfs_webhdfs_url:
+    _hdfs_webhdfs_url = f"http://{_hdfs_webhdfs_url}"
+_hdfs_webhdfs_user = _hdfs_conf.get("webhdfs", {}).get("user", "hadoop")
+CONNECT_TO_CLUSTER = bool((config.get("app") or {}).get("connect_to_cluster", True))
+_hdfs_client = None if not CONNECT_TO_CLUSTER else InsecureClient(_hdfs_webhdfs_url, user=_hdfs_webhdfs_user)
 
 # grep -n 的命中行是「行号:内容」，-A 带出来的上下文行是「行号-内容」
 _GREP_HIT = re.compile(r"^\d+:")
@@ -558,6 +566,104 @@ def log_read(host: str, container_id: str, filename: str, log_url: str = "",
         payload["note"] = "返回体过大已截断，text 只剩开头 4000 字；用 level / limit 收窄再取"
         return _dump(ok(payload, cost_ms=res.cost_ms, truncated=True))
     return _dump(ok(payload, cost_ms=res.cost_ms))
+
+
+@register_tool(AGENT_NAME, priority=2)
+@tool("log__hdfs_ls")
+def ls_hdfs(path: str = "/") -> str:
+    """
+    (工具优先级：2)
+    列出 HDFS 上指定路径下的文件和目录
+    参数：
+        path：可选，指定的 HDFS 路径，默认 "/"。
+    返回：
+        - 成功：
+            权限\t复制数\t所有者\t组\t类型\t大小\t修改时间\t路径
+        - 失败：返回错误信息，例如："查询路径失败: 错误信息"
+    """
+    if not _hdfs_client:
+        return _dump(fail(ERR_REFUSED, "当前被禁止访问 HDFS 文件系统，请进行询问用户"))
+    try:
+        root = _hdfs_client.list(path, status=True)
+    except Exception as e:
+        return _dump(fail(ERR_UNSUPPORTED, f"查询路径失败: {e}"))
+    lines = []
+    if path == '/':
+        path = ''
+    else:
+        path = path.rstrip('/')
+    for i in root:
+        status_dict = i[1]
+        file_name = i[0]
+        mod_time_ms = status_dict.get('modificationTime')
+        mod_time = (datetime.fromtimestamp(mod_time_ms / 1000).strftime('%Y-%m-%d %H:%M:%S')
+                    if mod_time_ms is not None else 'UNKNOWN')
+        lines.append(f"{status_dict.get('permission', 0)}\t{status_dict.get('replication', '-')}"
+                     f"\t{status_dict.get('owner', 'UNKNOWN')}\t{status_dict.get('group', 'UNKNOWN')}"
+                     f"\t{status_dict.get('type', 'DIRECTORY')}\t{status_dict.get('length', 0)}"
+                     f"\t{mod_time}\t{path}/{file_name}")
+    return _dump(ok(f"Found {len(lines)} items\n" + "\n".join(lines)))
+
+
+@register_tool(AGENT_NAME, priority=2)
+@tool("log__hdfs_read")
+def read_hdfs_file(
+        path: str = "/", encoding: str = "utf-8",
+        mode: Literal["cat", "head", "tail"] = "cat",
+        n: int = 10
+) -> str:
+    """
+    (工具优先级：2)
+    读取 HDFS 上指定路径下的文件内容
+    参数：
+        path：可选，指定的 HDFS 路径，默认 "/"。
+        encoding：可选，指定的文件编码，默认 "utf-8"。
+        mode：可选，指定的读取模式，默认 "cat"。
+        n：可选，指定的读取行数，默认 10。 -> 当 mode 为 head 或tail 时有效
+    注意：
+        - 该工具可以直接读取二进制等其他编码的文件，但是不会自动帮你进行解析，且无法通过 tail head 进行读取（回自动降级为 cat）
+        - 该工具的文本读取会进行文本数量限制，所以能用 tail head 的就尽量使用，除非该文件大小并不是很大
+    返回：
+        - 成功：返回文件内容
+        - 失败：返回错误信息，例如："读取文件失败: 错误信息"
+    """
+    if not _hdfs_client:
+        return _dump(fail(ERR_REFUSED, "当前被禁止访问 HDFS 文件系统，请进行询问用户"))
+    payload = {
+        "file_path": path,
+        "encoding": encoding,
+        "mode": mode,
+    }
+    if mode == "head" or mode == "tail":
+        payload["n"] = n
+    try:
+        with _hdfs_client.read(path, encoding=encoding) as f:
+            lines = f.readlines()
+            if mode == "cat":
+                payload["text"] = "\n".join(lines)
+            elif mode == "head":
+                payload["text"] = "\n".join(lines[:n])
+            elif mode == "tail":
+                payload["text"] = "\n".join(lines[-n:])
+            else:
+                return _dump(fail(ERR_UNSUPPORTED, f"不支持的读取模式: {mode}"))
+        if len(json.dumps(payload, ensure_ascii=False)) > _MAX_CHARS:
+            payload["text"] = payload["text"][:2000]
+            payload["note"] = "返回体过大已截断，text 只剩开头 2000 字"
+        return _dump(ok(payload))
+    except Exception as e:
+        logger.warning(f"读取文件失败: {e}, 先尝试直接返回(可能是二进制)")
+        try:
+            payload['encoding'] = ''
+            payload['mode'] = 'cat'
+            with _hdfs_client.read(path, encoding='') as f:
+                payload["text"] = f.read()
+            if len(json.dumps(payload, ensure_ascii=False)) > _MAX_CHARS:
+                payload["text"] = payload["text"][:1000]
+                payload["note"] = "返回体过大已截断，text 只剩开头 1000 字"
+            return _dump(ok(payload))
+        except Exception as e:
+            return _dump(fail(ERR_UNSUPPORTED, f"读取文件失败: {e}"))
 
 
 # ---------------------------------------------------------------------------

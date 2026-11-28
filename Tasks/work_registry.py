@@ -25,6 +25,19 @@ def architecture_enabled() -> bool:
     return bool((config.get("task_architecture") or {}).get("enabled", False))
 
 
+_ops_checker_owner = False
+
+
+def set_ops_checker_owner(value: bool) -> None:
+    """ops 接管 checker 建 task 后，supervisor 的 checker 扫描不再抢跑。"""
+    global _ops_checker_owner
+    _ops_checker_owner = bool(value)
+
+
+def ops_checker_owner() -> bool:
+    return _ops_checker_owner
+
+
 _MAX_TITLE = 128
 _MAX_SUMMARY = 1500
 _MAX_LIMIT = 20

@@ -252,6 +252,11 @@ async def lifespan(api: FastAPI):
     async with _graph_scope(), ops_scope:
         api.state.main_graph = main_graph
         api.state.operations_agent = get_ops_agent() if _is_conn_cluster else None
+        if _is_conn_cluster:
+            # checker 行由 operations_main -> app_handover -> work.task 负责，
+            # supervisor 不再直接抢建 checker task。
+            from Tasks.work_registry import set_ops_checker_owner
+            set_ops_checker_owner(True)
         api.state.perceptron = start_perceptron(_background_runner)
         if _is_conn_cluster:
             from Tasks.dev_handover import set_dev_runner, set_dev_state_getter

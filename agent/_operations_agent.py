@@ -35,6 +35,7 @@ from Tools.alarm_sender import send_feishu_text, send_warning_msg
 from Tools.db import SessionLocal, AsyncSessionLocal
 from Tools.registry import get_tools, get_priority_tools
 from Tools.struct_analy import parse_route_message
+from Tasks.work_registry import architecture_enabled
 from load_config.config import config, ROOT_BASE_DIR_PATH, get_model_params
 from middleware.compose import run_before_model, chain_model_call_wrappers, ComposedModelResult, run_after_model, \
     chain_tool_call_wrappers
@@ -362,7 +363,7 @@ def app_summary(state: SummaryMsgModel) -> dict | None:
 
 
 async def app_handover(state: dict, runtime: Runtime) -> dict:
-    """把代码/调优问题转交开发 Agent：搬源码 -> 后台跑开发图 -> 飞书提醒"""
+    """把代码/调优问题转交开发：新架构建 work.task，旧架构搬源码并后台跑开发图。"""
     raw = dict(state or {})
     app_type = str(raw.get("app_type") or "").upper()
     app_file_path = str(raw.get("app_file_path") or "")
@@ -370,6 +371,51 @@ async def app_handover(state: dict, runtime: Runtime) -> dict:
     if app_type not in {"SPARK", "FLINK"}:
         return {"type": "error",
                 "error_desc_text": f"应用类型 {app_type or '未知'} 不支持转交开发（只支持 SPARK/FLINK）"}
+
+    error_describe = str(raw.get("error_describe") or "")
+    suggest = str(raw.get("suggest") or "")
+    task_list = [str(item) for item in (raw.get("task_list") or [])]
+    if not task_list:
+        # 模型偶尔漏填：用错误描述+建议兜底，别让整条转交白跑
+        task_list = [f"{error_describe}（建议：{suggest or '按错误描述修复'}）"]
+
+    if architecture_enabled():
+        # 新架构：ops 诊断结果直接建 work.task，DDA/DDA 由 work_supervisor 跑；
+        # 不搬源码、不启动旧的 ops: 开发线程。
+        from Tasks.work_checker import create_task_from_handover
+        app_id = runtime.context.app_id
+        app_name = Path(app_file_path).name if app_file_path else ""
+        try:
+            created = await create_task_from_handover(
+                app_id=app_id, app_type=app_type, app_name=app_name,
+                handover={"error_describe": error_describe,
+                          "suggest": suggest, "task_list": task_list},
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.error(f"创建开发任务失败: {type(exc).__name__}: {exc}")
+            return {"type": "error",
+                    "error_desc_text": f"创建开发任务失败：{type(exc).__name__}: {exc}"}
+        if created is None:
+            return {"type": "error",
+                    "error_desc_text": "没有可转交的未分配 checker 行（可能已由其他流程建 task）"}
+        task_id = str(created["task_id"])
+        project_name = str(created.get("project_name") or "")
+        await asyncio.to_thread(
+            send_feishu_text,
+            f"运维转交开发：应用 {app_id}（{app_name or '未知'}，{app_type}）\n"
+            f"错误：{error_describe}\n任务：{task_id}",
+        )
+        return {
+            "handover_task_id": task_id,
+            "handover_app_name": app_name,
+            "handover_project_name": project_name,
+            "messages": [AIMessage(content=(
+                f"已创建开发任务 {task_id}（项目 {project_name or '待定'}）。\n"
+                f"错误描述：{error_describe or '无'}"
+            ))],
+        }
+
+    # 旧架构：源码搬进 tmp_code -> 后台跑开发图
     if not app_file_path or not Path(app_file_path).is_dir():
         return {"type": "error",
                 "error_desc_text": f"没有可用的源码目录（app_file_path={app_file_path!r}），无法转交开发"}
@@ -386,12 +432,6 @@ async def app_handover(state: dict, runtime: Runtime) -> dict:
         logger.error(f"转交开发前搬移源码失败: {type(exc).__name__}: {exc}")
         return {"type": "error", "error_desc_text": f"搬移源码失败：{type(exc).__name__}: {exc}"}
 
-    error_describe = str(raw.get("error_describe") or "")
-    suggest = str(raw.get("suggest") or "")
-    task_list = [str(item) for item in (raw.get("task_list") or [])]
-    if not task_list:
-        # 模型偶尔漏填：用错误描述+建议兜底，别让整条转交白跑
-        task_list = [f"{error_describe}（建议：{suggest or '按错误描述修复'}）"]
     handover = {
         "app_id": app_id,
         "app_type": app_type.lower(),
@@ -562,8 +602,10 @@ async def chat_end(
         state: OperationsAndReconcileMainState,
         runtime: Runtime
 ) -> OperationsAndReconcileOutputState:
-    # 转交开发时不解锁：开发流程还没结束，运行记录/租约由 Tasks.dev_handover 收尾
+    # 旧架构转交开发时不解锁：开发流程还没结束，运行记录/租约由 Tasks.dev_handover 收尾。
+    # 新架构建了 work.task，checker 行/租约归任务管，ops 运行到这里可以解锁。
     handover_tid = state.get("handover_dev_thread_id")
+    handover_task_id = state.get("handover_task_id")
     _tool_progress_savepoint.pop(runtime.context.session_id, None)
     if not handover_tid:
         try:
@@ -589,11 +631,13 @@ async def chat_end(
             type="error",
             out_msg=state.get("error_desc_text", ""),
             handover_dev_thread_id=handover_tid or "",
+            handover_task_id=handover_task_id or "",
         )
     return OperationsAndReconcileOutputState(
         type="info",
         out_msg=state.get("messages")[-1].content,
         handover_dev_thread_id=handover_tid or "",
+        handover_task_id=handover_task_id or "",
     )
 
 
